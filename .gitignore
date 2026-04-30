@@ -1,1 +1,5 @@
 .DS_Store
+.tinycode/logs/
+.tinycode/sessions/
+.tinycode/state/
+.tinycode/tmp-write-test.txt

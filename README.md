@@ -1,2 +1,90 @@
 # tiny-code
 
+一个使用 Go 编写的本地 TUI 代码助手原型，当前实现了最小可运行骨架：
+
+- Bubble Tea TUI 入口
+- JSON 配置加载
+- Anthropic / OpenAI HTTP provider 封装
+- 会话持久化到 `.tinycode/`
+- 权限模式：`read-only` / `write` / `plan` / `unrestricted`
+- 文件工具、shell 工具、subAgent 工具
+- `Esc` 中断当前流式输出或工具执行
+- 非 TTY 环境自动回退到 line mode
+
+## 配置
+
+默认配置模板在 `configs/config.example.json`。
+
+首次运行建议先复制：
+
+```bash
+cp configs/config.example.json configs/config.json
+```
+
+然后修改：
+
+- `provider.type`: `anthropic` 或 `openai`
+- `provider.base_url`
+- `provider.api_key`
+- `model.name`
+- `mode`
+- `shell.allowlist` / `shell.denylist`
+
+也支持环境变量覆盖：
+
+- `TINY_CODE_PROVIDER_TYPE`
+- `TINY_CODE_BASE_URL`
+- `TINY_CODE_API_KEY`
+- `TINY_CODE_MODEL`
+- `TINY_CODE_MODE`
+- `TINY_CODE_WORKSPACE_ROOT`
+
+## 启动
+
+TTY 环境启动：
+
+```bash
+go run ./cmd/tiny-code --config configs/config.json
+```
+
+可选参数：
+
+```bash
+go run ./cmd/tiny-code --config configs/config.json --workdir . --mode plan
+```
+
+如果当前环境没有可用 TTY，会自动进入 line mode，适合管道或脚本验证：
+
+```bash
+printf '/mode write\n@write .tinycode/demo.txt|hello\ny\n/exit\n' | go run ./cmd/tiny-code --config configs/config.json
+```
+
+## Slash Commands
+
+- `/help`
+- `/clear`
+- `/exit`
+- `/model`
+- `/mode`
+- `/mode <read-only|write|plan|unrestricted>`
+- `/tools`
+- `/history`
+
+## 工具输入约定
+
+当前原型支持通过输入前缀直接触发工具：
+
+- `@list`
+- `@read path/to/file`
+- `@search keyword`
+- `@write path|content`
+- `@edit path|old|new`
+- `@sh command`
+- `@subagent task`
+
+说明：
+
+- `@write` / `@edit` 会先生成 diff 预览，再通过 `y/n` 确认是否落盘
+- shell 命令会按模式和 allowlist / denylist 校验
+- 按 `Esc` 可中断当前流式请求或执行中的工具任务
+- `/mode` 不仅会更新会话状态，也会同步更新本地工具的权限模式

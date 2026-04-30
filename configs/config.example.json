@@ -1,0 +1,35 @@
+{
+  "provider": {
+    "type": "anthropic",
+    "base_url": "https://api.anthropic.com",
+    "api_key": ""
+  },
+  "model": {
+    "name": "claude-sonnet-4-5",
+    "max_tokens": 4096,
+    "temperature": 0.2,
+    "stream": true
+  },
+  "workspace": {
+    "root": "."
+  },
+  "mode": "plan",
+  "shell": {
+    "allowlist": [
+      "ls",
+      "pwd",
+      "find",
+      "git status",
+      "go test"
+    ],
+    "denylist": [
+      "rm -rf",
+      "git reset --hard"
+    ],
+    "timeout_seconds": 30
+  },
+  "session": {
+    "history_limit": 100,
+    "autosave": true
+  }
+}
