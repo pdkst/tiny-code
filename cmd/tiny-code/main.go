@@ -31,7 +31,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if err := tui.Run(context.Background(), runtime.Agent, runtime.Store, runtime.Files, runtime.Session); err != nil {
+	if err := tui.Run(context.Background(), runtime.Agent, runtime.Manager, runtime.Store, runtime.Files, runtime.Session, runtime.Config); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

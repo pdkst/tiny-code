@@ -6,7 +6,8 @@
 - JSON 配置加载
 - Anthropic / OpenAI HTTP provider 封装
 - 会话持久化到 `.tinycode/`
-- 权限模式：`read-only` / `write` / `plan` / `unrestricted`
+- 权限模式：`read` / `write` / `plan` / `bypass`，默认 `read`
+- 空输入框按 `Shift+Tab` 切换模式（`read` → `write` → `plan` → `bypass`）
 - 文件工具、shell 工具、subAgent 工具
 - `Esc` 中断当前流式输出或工具执行
 - 非 TTY 环境自动回退到 line mode
@@ -50,7 +51,7 @@ go run ./cmd/tiny-code --config configs/config.json
 可选参数：
 
 ```bash
-go run ./cmd/tiny-code --config configs/config.json --workdir . --mode plan
+go run ./cmd/tiny-code --config configs/config.json --workdir . --mode read-only
 ```
 
 如果当前环境没有可用 TTY，会自动进入 line mode，适合管道或脚本验证：
@@ -66,7 +67,7 @@ printf '/mode write\n@write .tinycode/demo.txt|hello\ny\n/exit\n' | go run ./cmd
 - `/exit`
 - `/model`
 - `/mode`
-- `/mode <read-only|write|plan|unrestricted>`
+- `/mode <read|write|plan|bypass>`
 - `/tools`
 - `/history`
 
@@ -79,12 +80,13 @@ printf '/mode write\n@write .tinycode/demo.txt|hello\ny\n/exit\n' | go run ./cmd
 - `@search keyword`
 - `@write path|content`
 - `@edit path|old|new`
-- `@sh command`
+- `!command` (如 `!git status`)
 - `@subagent task`
 
 说明：
 
 - `@write` / `@edit` 会先生成 diff 预览，再通过 `y/n` 确认是否落盘
+- `!` 前缀用于执行 shell 命令（如 `!ls`、`!git status`）
 - shell 命令会按模式和 allowlist / denylist 校验
 - 按 `Esc` 可中断当前流式请求或执行中的工具任务
 - `/mode` 不仅会更新会话状态，也会同步更新本地工具的权限模式

@@ -1,8 +1,6 @@
 {
   "provider": {
-    "type": "anthropic",
-    "base_url": "https://api.anthropic.com",
-    "api_key": ""
+    "type": "anthropic"
   },
   "model": {
     "name": "claude-sonnet-4-5",
@@ -13,7 +11,7 @@
   "workspace": {
     "root": "."
   },
-  "mode": "plan",
+  "mode": "read",
   "shell": {
     "allowlist": [
       "ls",

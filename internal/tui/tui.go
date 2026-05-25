@@ -6,19 +6,70 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
 	"tiny-code/internal/agent"
+	"tiny-code/internal/config"
+	"tiny-code/internal/safety"
 	"tiny-code/internal/session"
 	"tiny-code/internal/slash"
 	"tiny-code/internal/tools"
 )
 
+const (
+	maxSuggestions  = 10
+	statusBarHeight = 1
+	inputBoxHeight  = 3
+)
+
+// overlay identifies which modal overlay is active
+type overlay int
+
+const (
+	overlayNone     overlay = iota
+	overlaySession
+	overlayMode
+	overlayModel
+	overlayProvider
+)
+
+// Shared styles for list rendering (avoid re-creating per render cycle)
+var (
+	styleSelected = lipgloss.NewStyle().Foreground(lipgloss.Color("205")).Bold(true)
+	styleItem     = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	styleCurrent  = lipgloss.NewStyle().Foreground(lipgloss.Color("14"))
+	styleDim      = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	styleBold     = lipgloss.NewStyle().Bold(true)
+	styleLabel    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("14"))
+	styleHint     = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	styleError    = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	styleInfo     = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+)
+
+var modeList = []string{"read", "write", "plan", "bypass"}
+
 type Runner interface {
 	Run(context.Context, *session.State, string, func(agent.ToolCall), func(string) error) error
+}
+
+type SessionManager interface {
+	LoadOrCreate(mode, model, workspace string) (*session.Session, error)
+	NewSession(mode, model, workspace string) (*session.Session, error)
+	SwitchSession(id string) (*session.Session, error)
+	AppendLine(line session.Line) error
+	ClearCurrent() error
+	ListSessions() ([]session.Session, error)
+	Current() *session.Session
+	CurrentLines() []session.Line
+	UpdateMode(mode string) error
+	RenameCurrent(name string) error
+	PersistCurrent() error
+	LastLines(n int) []session.Line
 }
 
 type SessionStore interface {
@@ -34,52 +85,89 @@ type ModeSetter interface {
 }
 
 type Model struct {
-	ctx         context.Context
-	runner      Runner
-	store       SessionStore
-	applier     FileApplier
-	state       *session.State
-	input       textinput.Model
-	lines       []string
-	status      string
-	width       int
-	height      int
-	cancel      context.CancelFunc
-	busy        bool
-	interrupted bool
-	events      chan tea.Msg
-	pending     *tools.PendingWrite
+	ctx            context.Context
+	runner         Runner
+	manager        SessionManager
+	store          SessionStore
+	applier        FileApplier
+	state          *session.State
+	cfg            *config.Config
+	input          textinput.Model
+	viewport       viewport.Model
+	status         string
+	width          int
+	height         int
+	cancel         context.CancelFunc
+	busy           bool
+	interrupted    bool
+	events         chan tea.Msg
+	pending        *tools.PendingWrite
+	overlay        overlay
+	// Session selection
+	sessionList  []session.Session
+	sessionIndex int
+	// Mode selection
+	modeIndex int
+	// Model selection
+	modelIndex int
+	// Provider config sub-state
+	configStep     int // 0=inactive, 1=selecting provider, 2=entering base URL, 3=entering API key
+	configProvider string
+	providerIndex  int
+	// Slash completion
+	slashSuggestions []slash.Suggestion
+	slashIndex       int
+	slashOpen        bool
+	lastSlashInput   string // track previous input to avoid unnecessary refresh
+	slashRender      string // cached rendered string
+	// Tool expansion
+	expandedTools   map[int]bool
+	currentResponse string
+	thinkingPhase  int
 }
 
 type outputMsg string
-
 type errMsg struct{ err error }
-
 type doneMsg struct{}
-
 type toolMsg struct{ call agent.ToolCall }
+type sessionsLoadedMsg struct{ sessions []session.Session }
+type thinkingTickMsg time.Time
 
-func NewModel(ctx context.Context, runner Runner, store SessionStore, applier FileApplier, state *session.State) Model {
+func NewModel(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config) Model {
 	input := textinput.New()
 	input.Placeholder = "Ask tiny-code"
 	input.Focus()
 	input.CharLimit = 4000
 	input.Width = 80
+
+	vp := viewport.New(80, 10)
+
 	return Model{
-		ctx:     ctx,
-		runner:  runner,
-		store:   store,
-		applier: applier,
-		state:   state,
-		input:   input,
-		lines:   []string{"tiny-code ready"},
-		status:  fmt.Sprintf("model=%s workspace=%s mode=%s", state.Model, state.Workspace, state.Mode),
-		events:  make(chan tea.Msg, 256),
+		ctx:           ctx,
+		runner:        runner,
+		manager:       manager,
+		store:         store,
+		applier:       applier,
+		state:         state,
+		cfg:           cfg,
+		input:         input,
+		viewport:      vp,
+		status:        buildStatus(state.Model, state.Workspace, state.Mode),
+		events:        make(chan tea.Msg, 256),
+		expandedTools: make(map[int]bool),
 	}
 }
 
+func buildStatus(model, workspace, mode string) string {
+	return fmt.Sprintf("model=%s mode=%s | %s", model, mode, workspace)
+}
+
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(textinput.Blink, m.waitForEvent())
+	return tea.Batch(
+		textinput.Blink,
+		m.waitForEvent(),
+		m.loadSessionsCmd(),
+	)
 }
 
 func (m Model) waitForEvent() tea.Cmd {
@@ -88,121 +176,210 @@ func (m Model) waitForEvent() tea.Cmd {
 	}
 }
 
+func (m Model) loadSessionsCmd() tea.Cmd {
+	return func() tea.Msg {
+		sessions, _ := m.manager.ListSessions()
+		return sessionsLoadedMsg{sessions: sessions}
+	}
+}
+
+func (m Model) startThinkingTick() tea.Cmd {
+	return tea.Tick(500 * time.Millisecond, func(t time.Time) tea.Msg {
+		return thinkingTickMsg(t)
+	})
+}
+
+// --- overlay helpers ---
+
+func (m *Model) closeOverlay() {
+	m.overlay = overlayNone
+	m.configStep = 0
+	m.input.SetValue("")
+	m.input.Placeholder = "Ask tiny-code"
+}
+
+func (m *Model) openOverlay(o overlay) {
+	m.overlay = o
+	m.closeSlashCompletion()
+	m.input.SetValue("")
+}
+
+// --- mode update helper (shared by ShiftTab, /mode <name>, overlay Enter) ---
+
+func (m *Model) updateMode(newMode string) {
+	parsed := safety.ParseMode(newMode)
+	m.state.Mode = string(parsed)
+	if setter, ok := m.applier.(ModeSetter); ok {
+		setter.SetMode(string(parsed))
+	}
+	_ = m.manager.UpdateMode(string(parsed))
+	m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+}
+
+// --- line rendering ---
+
+func (m *Model) appendLine(line session.Line) {
+	_ = m.manager.AppendLine(line)
+	m.updateViewport()
+}
+
+func (m *Model) updateViewport() {
+	content := m.renderLines()
+	m.viewport.SetContent(content)
+	m.viewport.GotoBottom()
+}
+
+func (m *Model) renderLines() string {
+	lines := m.manager.CurrentLines()
+	var result []string
+	whiteDot := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).Render("●")
+	greenDot := lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Render("●")
+	redDot := lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("●")
+	grayDot := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("●")
+
+	for i, line := range lines {
+		switch line.Type {
+		case "user":
+			userStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2)
+			result = append(result, whiteDot+" "+userStyle.Render(line.Content))
+		case "assistant":
+			assistantStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2)
+			result = append(result, whiteDot+" "+assistantStyle.Render(line.Content))
+		case "tool":
+			dot := greenDot
+			if line.Failed {
+				dot = redDot
+			}
+			indicator := "▶"
+			if m.expandedTools[i] {
+				indicator = "▼"
+			}
+			toolStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
+			if line.Failed {
+				toolStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+			}
+			toolLine := toolStyle.PaddingLeft(2).Render(fmt.Sprintf("%s (%s) %s", line.ToolName, line.Duration, indicator))
+			result = append(result, dot+" "+toolLine)
+			if m.expandedTools[i] && line.ToolOutput != "" {
+				outputStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4)
+				if line.Failed {
+					outputStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9")).PaddingLeft(4)
+				}
+				result = append(result, outputStyle.Render(line.ToolOutput))
+			}
+		case "slash":
+			result = append(result, lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render(line.Content))
+		case "system":
+			result = append(result, grayDot+" "+lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2).Render(line.Content))
+		case "clear":
+			result = append(result, lipgloss.NewStyle().Foreground(lipgloss.Color("14")).Render("--- session cleared ---"))
+		case "error":
+			result = append(result, redDot+" "+styleError.PaddingLeft(2).Render(line.Content))
+		case "pending":
+			result = append(result, line.Content)
+			result = append(result, lipgloss.NewStyle().Foreground(lipgloss.Color("14")).Render("apply diff? input y/n"))
+		}
+	}
+	// Show streaming response as a temporary line
+	if m.currentResponse != "" {
+		assistantStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2)
+		result = append(result, whiteDot+" "+assistantStyle.Render(m.currentResponse))
+	} else if m.busy {
+		dots := strings.Repeat(".", m.thinkingPhase+1)
+		result = append(result, grayDot+" "+styleDim.PaddingLeft(2).Render("thinking"+dots))
+	}
+	return strings.Join(result, "\n")
+}
+
+// --- generic list rendering ---
+
+func renderSelectList(header string, items []string, current string, selectedIndex int) string {
+	lines := make([]string, 0, len(items)+1)
+	lines = append(lines, styleBold.Render(header))
+
+	for i, item := range items {
+		line := item
+		if item == current {
+			line = styleCurrent.Render(item + " (current)")
+		} else {
+			line = styleItem.Render(item)
+		}
+		if i == selectedIndex {
+			lines = append(lines, styleSelected.Render("> "+line))
+		} else {
+			lines = append(lines, "  "+line)
+		}
+	}
+
+	return lipgloss.NewStyle().Padding(1, 2).Render(strings.Join(lines, "\n"))
+}
+
+// --- Update: main dispatch ---
+
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case thinkingTickMsg:
+		if m.busy && m.currentResponse == "" {
+			m.thinkingPhase = (m.thinkingPhase + 1) % 3
+			m.updateViewport()
+			return m, tea.Batch(m.waitForEvent(), m.startThinkingTick())
+		}
+		return m, m.waitForEvent()
+	case sessionsLoadedMsg:
+		m.sessionList = msg.sessions
+		return m, m.waitForEvent()
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
 		m.input.Width = max(20, msg.Width-4)
+		viewportHeight := max(5, msg.Height-statusBarHeight-inputBoxHeight)
+		m.viewport = viewport.New(msg.Width-4, viewportHeight)
+		m.updateViewport()
 		return m, m.waitForEvent()
 	case tea.KeyMsg:
-		switch msg.Type {
-		case tea.KeyCtrlC:
-			return m, tea.Quit
-		case tea.KeyEsc:
-			if m.cancel != nil {
-				m.cancel()
-				m.cancel = nil
-				m.busy = false
-				m.interrupted = true
-				m.state.Interrupted = true
-				m.lines = append(m.lines, "[interrupt] cancelled current operation")
-				m.status = fmt.Sprintf("model=%s workspace=%s mode=%s interrupted", m.state.Model, m.state.Workspace, m.state.Mode)
-				return m, m.waitForEvent()
-			}
-		case tea.KeyEnter:
-			if m.pending != nil {
-				value := strings.TrimSpace(strings.ToLower(m.input.Value()))
-				if value == "y" {
-					if err := m.applier.ApplyWrite(m.pending.Path, m.pending.Content); err != nil {
-						m.lines = append(m.lines, "apply error: "+err.Error())
-					} else {
-						m.lines = append(m.lines, "pending diff applied")
-					}
-				} else {
-					m.lines = append(m.lines, "pending diff cancelled")
-				}
-				if err := m.store.Save(m.state); err != nil {
-					m.lines = append(m.lines, "save error: "+err.Error())
-				}
-				m.pending = nil
-				m.input.SetValue("")
-				return m, m.waitForEvent()
-			}
-			if m.busy {
-				return m, m.waitForEvent()
-			}
-			value := strings.TrimSpace(m.input.Value())
-			if value == "" {
-				return m, m.waitForEvent()
-			}
-			result := slash.Handle(value, m.state)
-			if result.Handled {
-				if setter, ok := m.applier.(ModeSetter); ok && strings.HasPrefix(value, "/mode ") {
-					setter.SetMode(strings.TrimSpace(strings.TrimPrefix(value, "/mode ")))
-				}
-				m.lines = append(m.lines, "> "+value, result.Output)
-				m.input.SetValue("")
-				m.status = fmt.Sprintf("model=%s workspace=%s mode=%s", m.state.Model, m.state.Workspace, m.state.Mode)
-				if err := m.store.Save(m.state); err != nil {
-					m.lines = append(m.lines, "save error: "+err.Error())
-				}
-				if result.Exit {
-					return m, tea.Quit
-				}
-				return m, m.waitForEvent()
-			}
-			m.lines = append(m.lines, "> "+value, "")
-			m.input.SetValue("")
-			m.busy = true
-			m.interrupted = false
-			m.state.Interrupted = false
-			m.status = fmt.Sprintf("model=%s workspace=%s mode=%s running", m.state.Model, m.state.Workspace, m.state.Mode)
-			runCtx, cancel := context.WithCancel(m.ctx)
-			m.cancel = cancel
-			go func(input string) {
-				err := m.runner.Run(runCtx, m.state, input, func(call agent.ToolCall) {
-					m.events <- toolMsg{call: call}
-				}, func(chunk string) error {
-					m.events <- outputMsg(chunk)
-					return nil
-				})
-				if err != nil {
-					m.events <- errMsg{err: err}
-					return
-				}
-				m.events <- doneMsg{}
-			}(value)
-			return m, m.waitForEvent()
+		// Overlay mode dispatch
+		if m.overlay != overlayNone {
+			return m.handleOverlayKeys(msg)
 		}
+		// Slash completion navigation
+		if m.slashOpen && (msg.Type == tea.KeyUp || msg.Type == tea.KeyDown || msg.Type == tea.KeyTab) {
+			return m.handleSlashKeys(msg)
+		}
+		return m.handleNormalKeys(msg)
 	case outputMsg:
-		if len(m.lines) == 0 {
-			m.lines = append(m.lines, string(msg))
-		} else {
-			m.lines[len(m.lines)-1] += string(msg)
-		}
+		m.currentResponse += string(msg)
+		m.updateViewport()
 		return m, m.waitForEvent()
 	case toolMsg:
-		m.lines = append(m.lines, fmt.Sprintf("[tool] %s (%s)", msg.call.Name, msg.call.Duration))
+		m.appendLine(session.Line{
+			Type:       "tool",
+			ToolName:   msg.call.Name,
+			Duration:   msg.call.Duration.String(),
+			ToolOutput: msg.call.Output,
+			Failed:     !msg.call.Succeeded,
+		})
+		m.expandedTools[len(m.manager.CurrentLines())-1] = false
 		if msg.call.Pending != nil {
 			m.pending = msg.call.Pending
-			m.lines = append(m.lines, msg.call.Pending.Diff, "apply diff? input y/n and press Enter")
+			m.appendLine(session.Line{Type: "pending", Content: msg.call.Pending.Diff})
 		}
 		return m, m.waitForEvent()
 	case errMsg:
 		m.busy = false
 		m.cancel = nil
-		m.lines = append(m.lines, "error: "+msg.err.Error())
-		m.status = fmt.Sprintf("model=%s workspace=%s mode=%s error", m.state.Model, m.state.Workspace, m.state.Mode)
-		_ = m.store.Save(m.state)
+		m.currentResponse = ""
+		m.appendLine(session.Line{Type: "error", Content: msg.err.Error()})
+		m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) + " error"
 		return m, m.waitForEvent()
 	case doneMsg:
 		m.busy = false
 		m.cancel = nil
-		m.status = fmt.Sprintf("model=%s workspace=%s mode=%s", m.state.Model, m.state.Workspace, m.state.Mode)
-		if err := m.store.Save(m.state); err != nil {
-			m.lines = append(m.lines, "save error: "+err.Error())
+		if m.currentResponse != "" {
+			content := m.currentResponse
+			m.currentResponse = ""
+			m.appendLine(session.Line{Type: "assistant", Content: content})
 		}
+		m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
 		return m, m.waitForEvent()
 	}
 
@@ -211,17 +388,647 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmd, m.waitForEvent())
 }
 
+// --- overlay key dispatch ---
+
+func (m Model) handleOverlayKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch m.overlay {
+	case overlaySession:
+		return m.handleSessionKeys(msg)
+	case overlayMode:
+		return m.handleModeKeys(msg)
+	case overlayModel:
+		return m.handleModelKeys(msg)
+	case overlayProvider:
+		return m.handleConfigKeys(msg)
+	}
+	return m, m.waitForEvent()
+}
+
+// --- normal key handling (no overlay active) ---
+
+func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyCtrlC:
+		return m, tea.Quit
+	case tea.KeyShiftTab:
+		if !m.busy && m.input.Value() == "" {
+			m.updateMode(string(safety.NextMode(m.state.Mode)))
+			return m, m.waitForEvent()
+		}
+	case tea.KeyEsc:
+		if m.cancel != nil {
+			m.cancel()
+			m.cancel = nil
+			m.busy = false
+			m.interrupted = true
+			m.state.Interrupted = true
+			m.appendLine(session.Line{Type: "system", Content: "[interrupt] cancelled"})
+			m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) + " interrupted"
+			return m, m.waitForEvent()
+		}
+		if m.slashOpen {
+			m.closeSlashCompletion()
+			return m, m.waitForEvent()
+		}
+	case tea.KeyUp:
+		m.viewport.LineUp(1)
+		return m, m.waitForEvent()
+	case tea.KeyDown:
+		m.viewport.LineDown(1)
+		return m, m.waitForEvent()
+	case tea.KeyEnter:
+		return m.handleEnterKey()
+	}
+	// Pass unhandled keys to input for typing
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(msg)
+	m.refreshSlashCompletion()
+	return m, tea.Batch(cmd, m.waitForEvent())
+}
+
+// --- Enter key handling ---
+
+func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
+	// Tool expansion when input is empty
+	if !m.busy && m.pending == nil && strings.TrimSpace(m.input.Value()) == "" {
+		lines := m.manager.CurrentLines()
+		if len(lines) > 0 {
+			lastToolIdx := -1
+			for i := len(lines) - 1; i >= 0; i-- {
+				if lines[i].Type == "tool" {
+					lastToolIdx = i
+					break
+				}
+			}
+			if lastToolIdx >= 0 && m.viewport.AtBottom() {
+				m.expandedTools[lastToolIdx] = !m.expandedTools[lastToolIdx]
+				m.updateViewport()
+				return m, m.waitForEvent()
+			}
+		}
+	}
+
+	// Pending diff confirmation
+	if m.pending != nil {
+		value := strings.TrimSpace(strings.ToLower(m.input.Value()))
+		if value == "y" {
+			if err := m.applier.ApplyWrite(m.pending.Path, m.pending.Content); err != nil {
+				m.appendLine(session.Line{Type: "error", Content: err.Error()})
+			} else {
+				m.appendLine(session.Line{Type: "system", Content: "diff applied"})
+			}
+		} else {
+			m.appendLine(session.Line{Type: "system", Content: "diff cancelled"})
+		}
+		m.pending = nil
+		m.input.SetValue("")
+		return m, m.waitForEvent()
+	}
+
+	if m.busy {
+		return m, m.waitForEvent()
+	}
+
+	value := strings.TrimSpace(m.input.Value())
+	if value == "" {
+		return m, m.waitForEvent()
+	}
+
+	// Handle slash commands
+	if strings.HasPrefix(value, "/") {
+		result := slash.Handle(value, m.state.Mode)
+		if result.Handled {
+			return m.handleSlashResult(value, result)
+		}
+	}
+
+	// Regular input - run through agent
+	return m.startAgent(value)
+}
+
+// --- slash command result dispatch ---
+
+func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, tea.Cmd) {
+	// Inline mode update from /mode <name>
+	if result.Data != "" && strings.HasPrefix(value, "/mode ") {
+		m.updateMode(result.Data)
+	}
+
+	// Inline rename from /rename <name>
+	if result.Data != "" && strings.HasPrefix(value, "/rename ") {
+		_ = m.manager.RenameCurrent(result.Data)
+	}
+
+	// Action dispatch — opens overlay or handles inline
+	switch result.Action {
+	case slash.ActionShowSessions:
+		m.openOverlay(overlaySession)
+		m.sessionIndex = 0
+		return m, m.loadSessionsCmd()
+	case slash.ActionShowModes:
+		m.openOverlay(overlayMode)
+		m.modeIndex = 0
+		return m, m.waitForEvent()
+	case slash.ActionShowModelList:
+		m.openOverlay(overlayModel)
+		m.modelIndex = 0
+		return m, m.waitForEvent()
+	case slash.ActionShowProviders:
+		m.openOverlay(overlayProvider)
+		m.configStep = 1
+		m.configProvider = ""
+		m.providerIndex = 0
+		m.input.Placeholder = ""
+		return m, m.waitForEvent()
+	}
+
+	// /new command
+	if value == "/new" {
+		sess, err := m.manager.NewSession(m.state.Mode, m.state.Model, m.state.Workspace)
+		if err != nil {
+			m.appendLine(session.Line{Type: "error", Content: err.Error()})
+		} else {
+			m.state.Mode = sess.Mode
+			m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+			m.updateViewport()
+		}
+		m.closeSlashCompletion()
+		m.input.SetValue("")
+		return m, m.waitForEvent()
+	}
+
+	// /clear command
+	if value == "/clear" {
+		_ = m.manager.ClearCurrent()
+		m.updateViewport()
+		m.closeSlashCompletion()
+		m.input.SetValue("")
+		return m, m.waitForEvent()
+	}
+
+	// Fallback: append slash output line
+	m.appendLine(session.Line{Type: "slash", Content: value})
+	if result.Output != "" {
+		m.appendLine(session.Line{Type: "slash", Content: result.Output})
+	}
+	m.closeSlashCompletion()
+	m.input.SetValue("")
+	if result.Exit {
+		return m, tea.Quit
+	}
+	return m, m.waitForEvent()
+}
+
+// --- agent launch ---
+
+func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
+	m.appendLine(session.Line{Type: "user", Content: value})
+	// Auto-name session with first user message
+	if m.manager.Current().Name == "" {
+		truncated := value
+		if len(truncated) > 40 {
+			truncated = truncated[:40] + "..."
+		}
+		_ = m.manager.RenameCurrent(truncated)
+		_ = m.manager.PersistCurrent()
+	}
+	m.currentResponse = ""
+	m.closeSlashCompletion()
+	m.input.SetValue("")
+	if m.cfg.APIKey() == "" {
+		m.appendLine(session.Line{Type: "error", Content: "api_key not configured - set it in ~/.tinycode/keys.json or env TINY_CODE_API_KEY"})
+		return m, m.waitForEvent()
+	}
+	m.busy = true
+	m.interrupted = false
+	m.state.Interrupted = false
+	m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) + " running"
+	runCtx, cancel := context.WithCancel(m.ctx)
+	m.cancel = cancel
+	go func(input string) {
+		err := m.runner.Run(runCtx, m.state, input, func(call agent.ToolCall) {
+			m.events <- toolMsg{call: call}
+		}, func(chunk string) error {
+			m.events <- outputMsg(chunk)
+			return nil
+		})
+		if err != nil {
+			m.events <- errMsg{err: err}
+			return
+		}
+		m.events <- doneMsg{}
+	}(value)
+	return m, tea.Batch(m.waitForEvent(), m.startThinkingTick())
+}
+
+// --- overlay key handlers ---
+
+func (m Model) handleSessionKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyEsc, tea.KeyCtrlC:
+		m.closeOverlay()
+		return m, m.waitForEvent()
+	case tea.KeyUp:
+		if m.sessionIndex > 0 {
+			m.sessionIndex--
+		}
+		return m, m.waitForEvent()
+	case tea.KeyDown:
+		maxIndex := len(m.sessionList)
+		if m.sessionIndex < maxIndex {
+			m.sessionIndex++
+		}
+		return m, m.waitForEvent()
+	case tea.KeyEnter:
+		// index 0 = new session, index 1+ = existing session
+		if m.sessionIndex == 0 {
+			sess, err := m.manager.NewSession(m.state.Mode, m.state.Model, m.state.Workspace)
+			if err != nil {
+				m.appendLine(session.Line{Type: "error", Content: err.Error()})
+			} else {
+				m.state.Mode = sess.Mode
+				m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+				m.updateViewport()
+			}
+		} else if len(m.sessionList) > 0 && m.sessionIndex-1 < len(m.sessionList) {
+			sess := m.sessionList[m.sessionIndex-1]
+			_, err := m.manager.SwitchSession(sess.ID)
+			if err != nil {
+				m.appendLine(session.Line{Type: "error", Content: err.Error()})
+			} else {
+				m.state.Mode = sess.Mode
+				m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+				m.updateViewport()
+			}
+		}
+		m.closeOverlay()
+		return m, m.waitForEvent()
+	case tea.KeyRunes:
+		if len(msg.Runes) == 1 && msg.Runes[0] == 'q' {
+			m.closeOverlay()
+			return m, m.waitForEvent()
+		}
+	}
+	return m, m.waitForEvent()
+}
+
+func (m Model) handleModeKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyEsc, tea.KeyCtrlC:
+		m.closeOverlay()
+		return m, m.waitForEvent()
+	case tea.KeyUp:
+		if m.modeIndex > 0 {
+			m.modeIndex--
+		}
+		return m, m.waitForEvent()
+	case tea.KeyDown:
+		if m.modeIndex < len(modeList)-1 {
+			m.modeIndex++
+		}
+		return m, m.waitForEvent()
+	case tea.KeyEnter:
+		m.updateMode(modeList[m.modeIndex])
+		m.closeOverlay()
+		return m, m.waitForEvent()
+	}
+	return m, m.waitForEvent()
+}
+
+func (m Model) handleModelKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	models := m.cfg.Models()
+	if len(models) == 0 {
+		m.closeOverlay()
+		return m, m.waitForEvent()
+	}
+	switch msg.Type {
+	case tea.KeyEsc, tea.KeyCtrlC:
+		m.closeOverlay()
+		return m, m.waitForEvent()
+	case tea.KeyUp:
+		if m.modelIndex > 0 {
+			m.modelIndex--
+		}
+		return m, m.waitForEvent()
+	case tea.KeyDown:
+		if m.modelIndex < len(models)-1 {
+			m.modelIndex++
+		}
+		return m, m.waitForEvent()
+	case tea.KeyEnter:
+		selectedModel := models[m.modelIndex]
+		m.cfg.Model.Name = selectedModel
+		m.state.Model = selectedModel
+		m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+		if err := m.cfg.SaveConfigToDisk(); err != nil {
+			m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save config: %v", err)})
+		}
+		m.closeOverlay()
+		return m, m.waitForEvent()
+	}
+	return m, m.waitForEvent()
+}
+
+func (m Model) handleConfigKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch m.configStep {
+	case 1: // Selecting provider from list
+		providers := m.cfg.ProviderList()
+		if len(providers) == 0 {
+			m.closeOverlay()
+			return m, m.waitForEvent()
+		}
+		switch msg.Type {
+		case tea.KeyEsc, tea.KeyCtrlC:
+			m.closeOverlay()
+			return m, m.waitForEvent()
+		case tea.KeyUp:
+			if m.providerIndex > 0 {
+				m.providerIndex--
+			}
+			return m, m.waitForEvent()
+		case tea.KeyDown:
+			if m.providerIndex < len(providers)-1 {
+				m.providerIndex++
+			}
+			return m, m.waitForEvent()
+		case tea.KeyEnter:
+			selected := providers[m.providerIndex]
+			m.configProvider = selected
+			m.configStep = 2
+			m.input.SetValue("")
+			m.input.Placeholder = "Enter base URL (optional, Enter to skip)"
+			return m, m.waitForEvent()
+		}
+		return m, m.waitForEvent()
+
+	case 2: // Entering base URL
+		switch msg.Type {
+		case tea.KeyEsc, tea.KeyCtrlC:
+			m.closeOverlay()
+			return m, m.waitForEvent()
+		case tea.KeyEnter:
+			url := strings.TrimSpace(m.input.Value())
+			if url != "" {
+				m.cfg.SetProviderURL(m.configProvider, url)
+			}
+			m.configStep = 3
+			m.input.SetValue("")
+			m.input.Placeholder = "Enter API key"
+			return m, m.waitForEvent()
+		}
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		return m, tea.Batch(cmd, m.waitForEvent())
+
+	case 3: // Entering API key
+		switch msg.Type {
+		case tea.KeyEsc, tea.KeyCtrlC:
+			m.closeOverlay()
+			return m, m.waitForEvent()
+		case tea.KeyEnter:
+			key := strings.TrimSpace(m.input.Value())
+			if key != "" {
+				m.cfg.SetProviderKey(m.configProvider, key)
+			}
+			// Switch to the configured provider and update model
+			m.cfg.Provider.Type = m.configProvider
+			models := m.cfg.Models()
+			if len(models) > 0 {
+				m.cfg.Model.Name = models[0]
+				m.state.Model = models[0]
+			}
+			m.state.Mode = m.cfg.Mode
+			if err := m.cfg.SaveKeysToDisk(); err != nil {
+				m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save keys: %v", err)})
+			}
+			if err := m.cfg.SaveConfigToDisk(); err != nil {
+				m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save config: %v", err)})
+			}
+			if m.cfg.APIKey() != "" {
+				m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("provider %s configured", m.configProvider)})
+			}
+			m.closeOverlay()
+			m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+			return m, m.waitForEvent()
+		}
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		return m, tea.Batch(cmd, m.waitForEvent())
+	}
+	return m, m.waitForEvent()
+}
+
+// --- slash completion ---
+
+func (m Model) handleSlashKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyTab:
+		m.applyCurrentSlashSuggestion()
+		return m, m.waitForEvent()
+	case tea.KeyUp:
+		if m.slashIndex > 0 {
+			m.slashIndex--
+			m.slashRender = buildSlashRender(m.slashSuggestions, m.slashIndex)
+		}
+		return m, m.waitForEvent()
+	case tea.KeyDown:
+		if m.slashIndex < len(m.slashSuggestions)-1 {
+			m.slashIndex++
+			m.slashRender = buildSlashRender(m.slashSuggestions, m.slashIndex)
+		}
+		return m, m.waitForEvent()
+	}
+	return m, m.waitForEvent()
+}
+
+func (m *Model) refreshSlashCompletion() {
+	if m.pending != nil || m.busy || m.overlay != overlayNone {
+		m.closeSlashCompletion()
+		return
+	}
+	currentInput := m.input.Value()
+	if currentInput == m.lastSlashInput && m.slashOpen {
+		return
+	}
+	m.lastSlashInput = currentInput
+	suggestions := slash.Complete(currentInput)
+	if len(suggestions) == 0 {
+		m.closeSlashCompletion()
+		return
+	}
+	m.slashSuggestions = suggestions
+	m.slashOpen = true
+	if m.slashIndex >= len(m.slashSuggestions) {
+		m.slashIndex = 0
+	}
+	m.slashRender = buildSlashRender(m.slashSuggestions, m.slashIndex)
+}
+
+func (m *Model) closeSlashCompletion() {
+	m.slashSuggestions = nil
+	m.slashIndex = 0
+	m.slashOpen = false
+	m.lastSlashInput = ""
+	m.slashRender = ""
+}
+
+func (m *Model) applyCurrentSlashSuggestion() {
+	if !m.slashOpen || len(m.slashSuggestions) == 0 {
+		return
+	}
+	m.input.SetValue(slash.ApplySuggestion(m.input.Value(), m.slashSuggestions[m.slashIndex]))
+	m.input.CursorEnd()
+	m.refreshSlashCompletion()
+}
+
+// --- View rendering ---
+
 func (m Model) View() string {
-	content := strings.Join(m.lines, "\n")
-	statusStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("205")).Bold(true)
-	inputStyle := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1)
-	body := lipgloss.NewStyle().Padding(1, 1).Render(content)
+	statusStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("15")).
+		Background(lipgloss.Color("62")).
+		Padding(0, 1).
+		Width(m.width)
+	statusBar := statusStyle.Render(m.status)
+
+	inputView := m.inputStyle().Render(m.input.View())
+
+	// Overlay mode — render overlay content + input
+	if m.overlay != overlayNone {
+		return lipgloss.JoinVertical(lipgloss.Left,
+			statusBar,
+			m.renderOverlay(),
+			inputView,
+		)
+	}
+
+	// Normal mode — messages + input + optional slash completion
+	bodyStyle := lipgloss.NewStyle().
+		Border(lipgloss.NormalBorder(), false, true, false, true).
+		BorderForeground(lipgloss.Color("62"))
+	body := bodyStyle.Render(m.viewport.View())
+
+	completion := m.renderSlashCompletion()
+	if completion != "" {
+		inputView = lipgloss.JoinVertical(lipgloss.Left, inputView, completion)
+	}
+
 	return lipgloss.JoinVertical(lipgloss.Left,
-		statusStyle.Render(m.status),
+		statusBar,
 		body,
-		inputStyle.Render(m.input.View()),
+		inputView,
 	)
 }
+
+func (m Model) renderOverlay() string {
+	switch m.overlay {
+	case overlaySession:
+		return m.renderSessionList()
+	case overlayMode:
+		return renderSelectList("Select mode (↑↓ select, Enter confirm, Esc cancel):", modeList, m.state.Mode, m.modeIndex)
+	case overlayModel:
+		return renderSelectList("Select model (↑↓ select, Enter confirm, Esc cancel):", m.cfg.Models(), m.state.Model, m.modelIndex)
+	case overlayProvider:
+		return m.renderConfigStep()
+	}
+	return ""
+}
+
+func (m Model) renderConfigStep() string {
+	switch m.configStep {
+	case 1:
+		return renderSelectList("Select provider (↑↓ select, Enter confirm, Esc cancel):", m.cfg.ProviderList(), m.cfg.Provider.Type, m.providerIndex)
+	case 2:
+		return m.renderConfigPrompt("Base URL for " + m.configProvider, "Type below, Enter to submit (empty = keep default), Esc to cancel")
+	case 3:
+		return m.renderConfigPrompt("API key for " + m.configProvider, "Type below, Enter to submit, Esc to cancel")
+	}
+	return ""
+}
+
+func (m Model) renderConfigPrompt(label, hint string) string {
+	return lipgloss.NewStyle().Padding(1, 2).Render(strings.Join([]string{
+		styleLabel.Render(label),
+		styleHint.Render(hint),
+	}, "\n"))
+}
+
+func (m Model) renderSessionList() string {
+	items := make([]string, 0, len(m.sessionList)*2+4)
+	items = append(items, styleBold.Render("Sessions (↑↓ select, Enter confirm, Esc/q cancel):"))
+
+	// "new session" always at top (index 0)
+	newLine := "new session"
+	if m.sessionIndex == 0 {
+		items = append(items, styleSelected.Render("> "+newLine))
+	} else {
+		items = append(items, styleItem.Render("  "+newLine))
+	}
+	items = append(items, "") // spacer
+
+	if len(m.sessionList) == 0 {
+		items = append(items, styleDim.Render("  No saved sessions"))
+	} else {
+		for i, sess := range m.sessionList {
+			displayIdx := i + 1
+			isSelected := displayIdx == m.sessionIndex
+			prefix := "  "
+			if isSelected {
+				prefix = "> "
+			}
+			name := sess.Name
+			if name == "" {
+				name = sess.ID
+			}
+			nameLine := prefix + name
+			if isSelected {
+				items = append(items, styleSelected.Render(nameLine))
+			} else {
+				items = append(items, styleItem.Render(nameLine))
+			}
+			timeStr := sess.UpdatedAt.Format("2006-01-02 15:04")
+			metaLine := fmt.Sprintf("    %s [%s] %s", timeStr, sess.Mode, sess.Model)
+			items = append(items, styleInfo.Render(metaLine))
+		}
+	}
+
+	return lipgloss.NewStyle().Padding(1, 2).Render(strings.Join(items, "\n"))
+}
+
+func (m Model) renderSlashCompletion() string {
+	return m.slashRender
+}
+
+func buildSlashRender(suggestions []slash.Suggestion, selectedIndex int) string {
+	if len(suggestions) == 0 {
+		return ""
+	}
+	items := make([]string, 0, min(len(suggestions), maxSuggestions))
+	for i, suggestion := range suggestions {
+		if i >= maxSuggestions {
+			break
+		}
+		line := suggestion.Display
+		if suggestion.Description != "" {
+			line += " — " + suggestion.Description
+		}
+		if i == selectedIndex {
+			items = append(items, styleSelected.Render("> "+line))
+			continue
+		}
+		items = append(items, styleItem.Render("  "+line))
+	}
+	return lipgloss.NewStyle().PaddingLeft(1).Render(strings.Join(items, "\n"))
+}
+
+func (m Model) inputStyle() lipgloss.Style {
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("62")).
+		Padding(0, 1)
+}
+
+// --- utilities ---
 
 func max(a int, b int) int {
 	if a > b {
@@ -230,19 +1037,41 @@ func max(a int, b int) int {
 	return b
 }
 
-func Run(ctx context.Context, runner Runner, store SessionStore, applier FileApplier, state *session.State) error {
-	if !isTerminal() {
-		return RunLineMode(ctx, runner, store, applier, state, os.Stdin, os.Stdout)
+func min(a int, b int) int {
+	if a < b {
+		return a
 	}
+	return b
+}
+
+func isTerminal() bool {
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return (info.Mode() & os.ModeCharDevice) != 0
+}
+
+// --- entry points ---
+
+func Run(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config) error {
+	if !isTerminal() {
+		return RunLineMode(ctx, runner, manager, store, applier, state, cfg, os.Stdin, os.Stdout)
+	}
+	// Start with a new session on every launch
+	_, _ = manager.NewSession(state.Mode, state.Model, state.Workspace)
 	options := []tea.ProgramOption{tea.WithInput(os.Stdin), tea.WithOutput(os.Stdout), tea.WithAltScreen()}
-	program := tea.NewProgram(NewModel(ctx, runner, store, applier, state), options...)
+	program := tea.NewProgram(NewModel(ctx, runner, manager, store, applier, state, cfg), options...)
 	_, err := program.Run()
 	return err
 }
 
-func RunLineMode(ctx context.Context, runner Runner, store SessionStore, applier FileApplier, state *session.State, input *os.File, output *os.File) error {
+func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config, input *os.File, output *os.File) error {
 	scanner := bufio.NewScanner(input)
-	fmt.Fprintf(output, "tiny-code line mode ready (model=%s workspace=%s mode=%s)\n", state.Model, state.Workspace, state.Mode)
+	fmt.Fprintf(output, "tiny-code line mode (model=%s mode=%s)\n", state.Model, state.Mode)
+	if cfg.APIKey() == "" {
+		fmt.Fprintln(output, "warning: api_key not configured — set it in ~/.tinycode/keys.json or env TINY_CODE_API_KEY")
+	}
 	var pending *tools.PendingWrite
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -255,37 +1084,48 @@ func RunLineMode(ctx context.Context, runner Runner, store SessionStore, applier
 				if err := applier.ApplyWrite(pending.Path, pending.Content); err != nil {
 					fmt.Fprintf(output, "apply error: %v\n", err)
 				} else {
-					fmt.Fprintln(output, "pending diff applied")
+					fmt.Fprintln(output, "diff applied")
 				}
 			case "n":
-				fmt.Fprintln(output, "pending diff cancelled")
+				fmt.Fprintln(output, "diff cancelled")
 			default:
-				fmt.Fprintln(output, "please input y or n")
+				fmt.Fprintln(output, "input y or n")
 				continue
-			}
-			if err := store.Save(state); err != nil {
-				fmt.Fprintf(output, "save error: %v\n", err)
 			}
 			pending = nil
 			continue
 		}
-		result := slash.Handle(line, state)
+
+		result := slash.Handle(line, state.Mode)
 		if result.Handled {
-			if setter, ok := applier.(ModeSetter); ok && strings.HasPrefix(line, "/mode ") {
-				setter.SetMode(strings.TrimSpace(strings.TrimPrefix(line, "/mode ")))
-			}
 			fmt.Fprintln(output, result.Output)
-			if err := store.Save(state); err != nil {
-				fmt.Fprintf(output, "save error: %v\n", err)
+			if strings.HasPrefix(line, "/mode ") {
+				newMode := strings.TrimSpace(strings.TrimPrefix(line, "/mode "))
+				parsed := safety.ParseMode(newMode)
+				state.Mode = string(parsed)
+				_ = manager.UpdateMode(string(parsed))
+			}
+			if line == "/clear" {
+				_ = manager.ClearCurrent()
+			}
+			if line == "/new" {
+				_, _ = manager.NewSession(state.Mode, state.Model, state.Workspace)
 			}
 			if result.Exit {
 				return nil
 			}
 			continue
 		}
+
 		var lastPending *tools.PendingWrite
 		err := runner.Run(ctx, state, line, func(call agent.ToolCall) {
 			fmt.Fprintf(output, "[tool] %s (%s)\n", call.Name, call.Duration)
+			_ = manager.AppendLine(session.Line{
+				Type:       "tool",
+				ToolName:   call.Name,
+				Duration:   call.Duration.String(),
+				ToolOutput: call.Output,
+			})
 			if call.Pending != nil {
 				lastPending = call.Pending
 			}
@@ -301,19 +1141,8 @@ func RunLineMode(ctx context.Context, runner Runner, store SessionStore, applier
 		if lastPending != nil {
 			pending = lastPending
 			fmt.Fprintln(output, pending.Diff)
-			fmt.Fprintln(output, "apply diff? input y/n")
-		}
-		if err := store.Save(state); err != nil {
-			fmt.Fprintf(output, "save error: %v\n", err)
+			fmt.Fprintln(output, "apply diff? y/n")
 		}
 	}
 	return scanner.Err()
-}
-
-func isTerminal() bool {
-	info, err := os.Stdin.Stat()
-	if err != nil {
-		return false
-	}
-	return (info.Mode() & os.ModeCharDevice) != 0
 }

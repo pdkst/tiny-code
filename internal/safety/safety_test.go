@@ -24,3 +24,27 @@ func TestCheckShellHonorsAllowAndDeny(t *testing.T) {
 		t.Fatalf("expected denylisted command to fail, got %v", err)
 	}
 }
+
+func TestParseModeDefaultRead(t *testing.T) {
+	mode := ParseMode("unknown")
+	if mode != ModeRead {
+		t.Fatalf("expected default mode to be read, got %q", mode)
+	}
+}
+
+func TestNextModeCyclesThroughModes(t *testing.T) {
+	modes := OrderedModes()
+	if len(modes) != 4 {
+		t.Fatalf("expected 4 ordered modes, got %d", len(modes))
+	}
+	if modes[0] != ModeRead {
+		t.Fatalf("expected first mode to be read, got %q", modes[0])
+	}
+	for i, mode := range modes {
+		next := NextMode(string(mode))
+		expected := modes[(i+1)%len(modes)]
+		if next != expected {
+			t.Fatalf("expected next mode for %q to be %q, got %q", mode, expected, next)
+		}
+	}
+}

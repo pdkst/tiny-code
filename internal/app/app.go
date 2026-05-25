@@ -20,6 +20,7 @@ type Runtime struct {
 	Logger  *logger.Logger
 	Session *session.State
 	Store   *session.Store
+	Manager *session.Manager
 	Agent   *agent.Agent
 	Files   *tools.FileTool
 	Shell   *tools.ShellTool
@@ -34,7 +35,7 @@ func Bootstrap(ctx context.Context, configPath string, overrides config.Override
 	if err := ensureRuntimeDirs(cfg.Workspace.Root); err != nil {
 		return nil, err
 	}
-	logr, err := logger.New(cfg.Workspace.Root)
+	logr, err := logger.New(cfg.Workspace.Root, false)
 	if err != nil {
 		return nil, err
 	}
@@ -42,21 +43,23 @@ func Bootstrap(ctx context.Context, configPath string, overrides config.Override
 	files := tools.NewFileTool(checker)
 	shell := tools.NewShellTool(checker, cfg.Shell.TimeoutSeconds)
 	subAgent := tools.NewSubAgentTool(files)
+	registry := tools.NewRegistry(files, shell, subAgent)
 	client, err := llm.NewClient(cfg)
 	if err != nil {
 		return nil, err
 	}
 	store := session.NewStore(cfg.Workspace.Root)
+	manager := session.NewManager(cfg.Workspace.Root)
 	state := session.NewState(string(checker.Mode), cfg.Model.Name, cfg.Workspace.Root)
-	ag := agent.New(agent.Dependencies{Client: client, Files: files, Shell: shell, SubAgent: subAgent, Logger: logr})
+	ag := agent.New(agent.Dependencies{Client: client, Files: files, Shell: shell, SubAgent: subAgent, Registry: registry, Logger: logr})
 	logr.Infof("runtime bootstrapped provider=%s model=%s workspace=%s", cfg.Provider.Type, cfg.Model.Name, cfg.Workspace.Root)
 	_ = ctx
-	return &Runtime{Config: cfg, Logger: logr, Session: state, Store: store, Agent: ag, Files: files, Shell: shell, Checker: checker}, nil
+	return &Runtime{Config: cfg, Logger: logr, Session: state, Store: store, Manager: manager, Agent: ag, Files: files, Shell: shell, Checker: checker}, nil
 }
 
 func ensureRuntimeDirs(root string) error {
 	dirs := []string{
-		filepath.Join(root, ".tinycode", "sessions"),
+		filepath.Join(root, ".tinycode", "history"),
 		filepath.Join(root, ".tinycode", "logs"),
 		filepath.Join(root, ".tinycode", "cache"),
 		filepath.Join(root, ".tinycode", "state"),

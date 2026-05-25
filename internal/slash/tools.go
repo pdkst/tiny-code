@@ -1,0 +1,20 @@
+package slash
+
+// ToolsCommand lists available local tools.
+type ToolsCommand struct{}
+
+func (c *ToolsCommand) Name() string        { return "/tools" }
+func (c *ToolsCommand) Usage() string       { return "/tools" }
+func (c *ToolsCommand) Description() string { return "list local tools" }
+
+func (c *ToolsCommand) Handle(input string) Result {
+	return Result{Handled: true, Output: "tools: read_file list_files glob_files search_text write_file edit_file run_shell subAgent"}
+}
+
+func (c *ToolsCommand) Complete(input string) []Suggestion {
+	return nil
+}
+
+func (c *ToolsCommand) ApplySuggestion(input string, suggestion Suggestion) string {
+	return suggestion.Value
+}

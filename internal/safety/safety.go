@@ -12,10 +12,10 @@ type Mode string
 type Operation string
 
 const (
-	ModeReadOnly     Mode = "read-only"
-	ModeWrite        Mode = "write"
-	ModePlan         Mode = "plan"
-	ModeUnrestricted Mode = "unrestricted"
+	ModeRead     Mode = "read"
+	ModeWrite    Mode = "write"
+	ModePlan     Mode = "plan"
+	ModeBypass   Mode = "bypass"
 )
 
 const (
@@ -25,6 +25,8 @@ const (
 )
 
 var ErrPermissionDenied = errors.New("permission denied")
+
+var orderedModes = []Mode{ModeRead, ModeWrite, ModePlan, ModeBypass}
 
 type Checker struct {
 	Workspace string
@@ -36,16 +38,32 @@ type Checker struct {
 func ParseMode(value string) Mode {
 	switch strings.TrimSpace(strings.ToLower(value)) {
 	case "read-only", "readonly", "read":
-		return ModeReadOnly
+		return ModeRead
 	case "write", "writable":
 		return ModeWrite
 	case "plan":
 		return ModePlan
-	case "unrestricted", "full":
-		return ModeUnrestricted
+	case "unrestricted", "full", "bypass":
+		return ModeBypass
 	default:
-		return ModePlan
+		return ModeRead
 	}
+}
+
+func OrderedModes() []Mode {
+	modes := make([]Mode, len(orderedModes))
+	copy(modes, orderedModes)
+	return modes
+}
+
+func NextMode(current string) Mode {
+	parsed := ParseMode(current)
+	for i, mode := range orderedModes {
+		if mode == parsed {
+			return orderedModes[(i+1)%len(orderedModes)]
+		}
+	}
+	return ModeRead
 }
 
 func NewChecker(workspace string, mode string, allowlist, denylist []string) *Checker {
@@ -62,20 +80,20 @@ func (c *Checker) CheckOperation(op Operation) error {
 		if op != OperationRead {
 			return fmt.Errorf("%w: mode %s blocks %s", ErrPermissionDenied, c.Mode, op)
 		}
-	case ModeReadOnly:
+	case ModeRead:
 		if op == OperationWrite {
 			return fmt.Errorf("%w: mode %s blocks %s", ErrPermissionDenied, c.Mode, op)
 		}
 	case ModeWrite:
 		return nil
-	case ModeUnrestricted:
+	case ModeBypass:
 		return nil
 	}
 	return nil
 }
 
 func (c *Checker) CheckPath(path string) error {
-	if c.Mode == ModeUnrestricted {
+	if c.Mode == ModeBypass {
 		return nil
 	}
 	resolved, err := filepath.Abs(path)
@@ -103,7 +121,7 @@ func (c *Checker) CheckShell(command string) error {
 	if c.Mode == ModePlan {
 		return fmt.Errorf("%w: mode %s blocks shell", ErrPermissionDenied, c.Mode)
 	}
-	if c.Mode == ModeUnrestricted {
+	if c.Mode == ModeBypass {
 		return nil
 	}
 	for _, allowed := range c.Allowlist {

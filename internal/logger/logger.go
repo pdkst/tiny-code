@@ -12,7 +12,7 @@ type Logger struct {
 	inner *log.Logger
 }
 
-func New(root string) (*Logger, error) {
+func New(root string, stdout bool) (*Logger, error) {
 	logPath := filepath.Join(root, ".tinycode", "logs", "tiny-code.log")
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create log directory: %w", err)
@@ -21,7 +21,10 @@ func New(root string) (*Logger, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open log file: %w", err)
 	}
-	writer := io.MultiWriter(os.Stdout, file)
+	var writer io.Writer = file
+	if stdout {
+		writer = io.MultiWriter(os.Stdout, file)
+	}
 	return &Logger{inner: log.New(writer, "tiny-code ", log.LstdFlags|log.Lmicroseconds)}, nil
 }
 

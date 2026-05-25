@@ -1,36 +1,446 @@
 package session
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
 
-type Message struct {
-	Role      string    `json:"role"`
-	Content   string    `json:"content"`
+// Line represents a single line in session history.
+type Line struct {
+	Type       string    `json:"type"`        // "user", "assistant", "tool", "slash", "system", "clear"
+	Content    string    `json:"content"`     // main content
+	ToolName   string    `json:"tool_name"`   // only for tool type
+	ToolOutput string    `json:"tool_output"` // tool execution output
+	Duration   string    `json:"duration"`    // tool execution duration
+	Failed     bool      `json:"failed"`      // tool execution failed
+	Timestamp  time.Time `json:"timestamp"`
+}
+
+// Session represents a single conversation session.
+type Session struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`      // optional user-defined name
 	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Mode      string    `json:"mode"`
+	Model     string    `json:"model"`
+	Workspace string    `json:"workspace"`
 }
 
+// Manager handles multiple sessions.
+type Manager struct {
+	root         string
+	current      *Session
+	currentLines []Line
+	mu           sync.Mutex
+	persisted    bool // whether the current session has been written to disk
+}
+
+// NewManager creates a session manager at the given root directory.
+func NewManager(root string) *Manager {
+	return &Manager{root: filepath.Join(root, ".tinycode", "history")}
+}
+
+// Current returns the current active session.
+func (m *Manager) Current() *Session {
+	return m.current
+}
+
+// CurrentLines returns lines of the current session.
+func (m *Manager) CurrentLines() []Line {
+	return m.currentLines
+}
+
+// LoadOrCreate loads the last session or creates a new one.
+func (m *Manager) LoadOrCreate(mode, model, workspace string) (*Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if err := os.MkdirAll(m.root, 0o755); err != nil {
+		return nil, fmt.Errorf("create sessions dir: %w", err)
+	}
+
+	// Try to load meta file to find current session
+	metaPath := filepath.Join(m.root, "meta.json")
+	meta, err := loadMeta(metaPath)
+	if err == nil && meta.CurrentID != "" {
+		sess, lines, err := m.loadSession(meta.CurrentID)
+		if err == nil {
+			m.current = sess
+			m.currentLines = lines
+			m.persisted = true
+			return sess, nil
+		}
+	}
+
+	// Create new session
+	sess := m.newSession(mode, model, workspace)
+	m.current = sess
+	m.currentLines = []Line{}
+	m.persisted = false
+	return sess, nil
+}
+
+// NewSession creates a new session in memory, not persisted until content is sent.
+func (m *Manager) NewSession(mode, model, workspace string) (*Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	sess := m.newSession(mode, model, workspace)
+	m.current = sess
+	m.currentLines = []Line{}
+	m.persisted = false
+	return sess, nil
+}
+
+func (m *Manager) newSession(mode, model, workspace string) *Session {
+	now := time.Now()
+	return &Session{
+		ID:        now.Format("20060102-150405"),
+		Name:      "",
+		CreatedAt: now,
+		UpdatedAt: now,
+		Mode:      mode,
+		Model:     model,
+		Workspace: workspace,
+	}
+}
+
+// SwitchSession switches to a different session by ID.
+func (m *Manager) SwitchSession(id string) (*Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	sess, lines, err := m.loadSession(id)
+	if err != nil {
+		return nil, err
+	}
+	m.current = sess
+	m.currentLines = lines
+	m.persisted = true
+	if err := m.saveMeta(); err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+// AppendLine adds a new line to the current session.
+func (m *Manager) AppendLine(line Line) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.current == nil {
+		return fmt.Errorf("no active session")
+	}
+
+	line.Timestamp = time.Now()
+	m.currentLines = append(m.currentLines, line)
+	m.current.UpdatedAt = time.Now()
+	if m.persisted {
+		return m.saveSession()
+	}
+	return nil
+}
+
+// ClearCurrent clears the current session content but keeps a record.
+func (m *Manager) ClearCurrent() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.current == nil {
+		return fmt.Errorf("no active session")
+	}
+
+	m.currentLines = []Line{{Type: "clear", Content: "session cleared", Timestamp: time.Now()}}
+	m.current.UpdatedAt = time.Now()
+	if m.persisted {
+		return m.saveSession()
+	}
+	return nil
+}
+
+// ListSessions returns all available sessions.
+func (m *Manager) ListSessions() ([]Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	entries, err := os.ReadDir(m.root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read sessions dir: %w", err)
+	}
+
+	var sessions []Session
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Name() == "meta.json" {
+			continue
+		}
+		name := entry.Name()
+		if filepath.Ext(name) != ".jsonl" {
+			continue
+		}
+		id := cleanSessionID(name)
+
+		// Use file modification time as UpdatedAt
+		info, err := entry.Info()
+		modTime := time.Time{}
+		if err == nil {
+			modTime = info.ModTime()
+		}
+
+		// Read session header (first line)
+		path := filepath.Join(m.root, name)
+		file, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+
+		sess := Session{ID: id, UpdatedAt: modTime}
+		scanner := bufio.NewScanner(file)
+		if scanner.Scan() {
+			var line Line
+			if err := json.Unmarshal(scanner.Bytes(), &line); err == nil {
+				if line.Type == "session_meta" {
+					sess.Name = line.Content
+					sess.Mode = line.ToolName
+					sess.Model = line.ToolOutput
+					sess.CreatedAt = line.Timestamp
+				}
+			}
+		}
+		file.Close()
+		sessions = append(sessions, sess)
+	}
+
+	// Sort by UpdatedAt descending
+	for i := 0; i < len(sessions)-1; i++ {
+		for j := i + 1; j < len(sessions); j++ {
+			if sessions[i].UpdatedAt.Before(sessions[j].UpdatedAt) {
+				sessions[i], sessions[j] = sessions[j], sessions[i]
+			}
+		}
+	}
+
+	return sessions, nil
+}
+
+func (m *Manager) loadSession(id string) (*Session, []Line, error) {
+	path := filepath.Join(m.root, id+".jsonl")
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open session file: %w", err)
+	}
+	defer file.Close()
+
+	// Get file modification time as UpdatedAt
+	info, err := file.Stat()
+	modTime := time.Time{}
+	if err == nil {
+		modTime = info.ModTime()
+	}
+
+	var sess Session
+	var lines []Line
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		var line Line
+		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
+			continue
+		}
+		// First line contains session metadata in special fields
+		if line.Type == "session_meta" {
+			sess.ID = id
+			sess.Name = line.Content
+			sess.Mode = line.ToolName
+			sess.Model = line.ToolOutput
+			sess.CreatedAt = line.Timestamp
+			sess.UpdatedAt = modTime
+			continue
+		}
+		lines = append(lines, line)
+	}
+
+	if sess.ID == "" {
+		sess.ID = id
+	}
+	if sess.UpdatedAt.IsZero() {
+		sess.UpdatedAt = modTime
+	}
+
+	return &sess, lines, scanner.Err()
+}
+
+func (m *Manager) saveSession() error {
+	if m.current == nil {
+		return fmt.Errorf("no active session")
+	}
+
+	path := filepath.Join(m.root, m.current.ID+".jsonl")
+	file, err := os.Create(path)
+	if err != nil {
+		return fmt.Errorf("create session file: %w", err)
+	}
+	defer file.Close()
+
+	// Write session metadata as first line
+	metaLine := Line{
+		Type:       "session_meta",
+		Content:    m.current.Name,
+		ToolName:   m.current.Mode,
+		ToolOutput: m.current.Model,
+		Timestamp:  m.current.CreatedAt,
+	}
+	data, _ := json.Marshal(metaLine)
+	file.Write(append(data, '\n'))
+
+	// Write all lines
+	for _, line := range m.currentLines {
+		data, _ := json.Marshal(line)
+		file.Write(append(data, '\n'))
+	}
+
+	return nil
+}
+
+func (m *Manager) saveMeta() error {
+	if m.current == nil {
+		return nil
+	}
+	metaPath := filepath.Join(m.root, "meta.json")
+	meta := Meta{CurrentID: m.current.ID}
+	data, _ := json.Marshal(meta)
+	return os.WriteFile(metaPath, append(data, '\n'), 0o644)
+}
+
+// Meta stores session metadata.
+type Meta struct {
+	CurrentID string `json:"current_id"`
+}
+
+func loadMeta(path string) (*Meta, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var meta Meta
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return nil, err
+	}
+	// Clean ID: remove any file extension if present
+	meta.CurrentID = cleanSessionID(meta.CurrentID)
+	return &meta, nil
+}
+
+func cleanSessionID(id string) string {
+	// Remove .jsonl or .json extension if present
+	id = strings.TrimSuffix(id, ".jsonl")
+	id = strings.TrimSuffix(id, ".json")
+	return id
+}
+
+// RenameCurrent updates the current session name.
+func (m *Manager) RenameCurrent(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.current == nil {
+		return fmt.Errorf("no active session")
+	}
+	m.current.Name = name
+	m.current.UpdatedAt = time.Now()
+	if m.persisted {
+		return m.saveSession()
+	}
+	return nil
+}
+
+// PersistCurrent writes the current session to disk if it hasn't been saved yet.
+func (m *Manager) PersistCurrent() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.current == nil {
+		return nil
+	}
+	if m.persisted {
+		return nil
+	}
+	if err := os.MkdirAll(m.root, 0o755); err != nil {
+		return fmt.Errorf("create sessions dir: %w", err)
+	}
+	if err := m.saveSession(); err != nil {
+		return err
+	}
+	if err := m.saveMeta(); err != nil {
+		return err
+	}
+	m.persisted = true
+	return nil
+}
+
+// UpdateMode updates the current session mode.
+func (m *Manager) UpdateMode(mode string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.current == nil {
+		return fmt.Errorf("no active session")
+	}
+	m.current.Mode = mode
+	m.current.UpdatedAt = time.Now()
+	if m.persisted {
+		return m.saveSession()
+	}
+	return nil
+}
+
+// LastLines returns the last n lines of current session.
+func (m *Manager) LastLines(n int) []Line {
+	if n <= 0 || len(m.currentLines) <= n {
+		return m.currentLines
+	}
+	return m.currentLines[len(m.currentLines)-n:]
+}
+
+// State is kept for compatibility with existing code.
 type State struct {
-	Messages   []Message  `json:"messages"`
-	Mode       string     `json:"mode"`
-	Model      string     `json:"model"`
-	Workspace  string     `json:"workspace"`
-	UpdatedAt  time.Time  `json:"updated_at"`
-	Interrupted bool      `json:"interrupted"`
+	Messages    []Message
+	Mode        string
+	Model       string
+	Workspace   string
+	UpdatedAt   time.Time
+	Interrupted bool
 }
 
-type Store struct {
-	root string
-	mu   sync.Mutex
+type Message struct {
+	Role       string
+	Content    string              // text content
+	ToolCalls  []ToolCallRecord    // assistant message with tool calls
+	ToolResult *ToolResultRecord   // tool_result message
+	CreatedAt  time.Time
 }
 
-func NewStore(root string) *Store {
-	return &Store{root: root}
+// ToolCallRecord records a tool call from the assistant.
+type ToolCallRecord struct {
+	ID    string
+	Name  string
+	Input string
+}
+
+// ToolResultRecord records a tool execution result.
+type ToolResultRecord struct {
+	ToolUseID string
+	Name      string
+	Content   string
+	IsError   bool
 }
 
 func NewState(mode, model, workspace string) *State {
@@ -39,6 +449,20 @@ func NewState(mode, model, workspace string) *State {
 
 func (s *State) Append(role, content string) {
 	s.Messages = append(s.Messages, Message{Role: role, Content: content, CreatedAt: time.Now()})
+	s.UpdatedAt = time.Now()
+}
+
+func (s *State) AppendToolCalls(content string, toolCalls []ToolCallRecord) {
+	s.Messages = append(s.Messages, Message{Role: "assistant", Content: content, ToolCalls: toolCalls, CreatedAt: time.Now()})
+	s.UpdatedAt = time.Now()
+}
+
+func (s *State) AppendToolResult(toolUseID, name, content string, isError bool) {
+	s.Messages = append(s.Messages, Message{
+		Role:      "user",
+		ToolResult: &ToolResultRecord{ToolUseID: toolUseID, Name: name, Content: content, IsError: isError},
+		CreatedAt: time.Now(),
+	})
 	s.UpdatedAt = time.Now()
 }
 
@@ -55,13 +479,20 @@ func (s *State) Last(n int) []Message {
 	return append([]Message(nil), s.Messages[len(s.Messages)-n:]...)
 }
 
+// Store is kept for compatibility.
+type Store struct {
+	root string
+	mu   sync.Mutex
+}
+
+func NewStore(root string) *Store {
+	return &Store{root: root}
+}
+
 func (st *Store) Save(state *State) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Join(st.root, ".tinycode", "sessions"), 0o755); err != nil {
-		return fmt.Errorf("create sessions dir: %w", err)
-	}
 	if err := os.MkdirAll(filepath.Join(st.root, ".tinycode", "state"), 0o755); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
@@ -72,7 +503,7 @@ func (st *Store) Save(state *State) error {
 	}
 
 	timestamp := time.Now().Format("20060102-150405")
-	snapshotPath := filepath.Join(st.root, ".tinycode", "sessions", timestamp+".json")
+	snapshotPath := filepath.Join(st.root, ".tinycode", "state", timestamp+".json")
 	latestPath := filepath.Join(st.root, ".tinycode", "state", "latest.json")
 	if err := os.WriteFile(snapshotPath, append(data, '\n'), 0o644); err != nil {
 		return fmt.Errorf("write snapshot: %w", err)

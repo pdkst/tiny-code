@@ -18,46 +18,49 @@ type AnthropicClient struct {
 }
 
 type anthropicRequest struct {
-	Model       string             `json:"model"`
-	MaxTokens   int                `json:"max_tokens"`
-	Temperature float64            `json:"temperature"`
-	System      string             `json:"system,omitempty"`
-	Stream      bool               `json:"stream"`
-	Messages    []anthropicMessage `json:"messages"`
+	Model       string                `json:"model"`
+	MaxTokens   int                   `json:"max_tokens"`
+	Temperature float64               `json:"temperature"`
+	System      string                `json:"system,omitempty"`
+	Stream      bool                  `json:"stream"`
+	Messages    []anthropicMessage    `json:"messages"`
+	Tools       []anthropicTool       `json:"tools,omitempty"`
 }
 
-type anthropicMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+type anthropicContentBlockDelta struct {
+	Type         string `json:"type"`
+	Text         string `json:"text,omitempty"`
+	PartialJSON  string `json:"partial_json,omitempty"`
 }
 
 type anthropicEvent struct {
-	Type  string `json:"type"`
-	Delta struct {
-		Text string `json:"text"`
-	} `json:"delta"`
+	Type         string                  `json:"type"`
+	Index        int                     `json:"index,omitempty"`
+	ContentBlock *anthropicContentBlock  `json:"content_block,omitempty"`
+	Delta        *anthropicContentBlockDelta `json:"delta,omitempty"`
+	Message      *struct {
+		StopReason string `json:"stop_reason"`
+	} `json:"message,omitempty"`
 }
 
-func (c *AnthropicClient) Stream(ctx context.Context, req Request, emit func(Event) error) error {
+func (c *AnthropicClient) Stream(ctx context.Context, req Request, handler func(Event) error) (*StreamResponse, error) {
 	payload := anthropicRequest{
 		Model:       req.Model,
 		MaxTokens:   req.MaxTokens,
 		Temperature: req.Temperature,
 		System:      req.SystemPrompt,
 		Stream:      true,
-		Messages:    make([]anthropicMessage, 0, len(req.Messages)),
-	}
-	for _, msg := range req.Messages {
-		payload.Messages = append(payload.Messages, anthropicMessage{Role: msg.Role, Content: msg.Content})
+		Messages:    toAnthropicMessages(req.Messages),
+		Tools:       toAnthropicTools(req.Tools),
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("marshal anthropic request: %w", err)
+		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
 	endpoint := strings.TrimRight(c.baseURL, "/") + "/v1/messages"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("create anthropic request: %w", err)
+		return nil, fmt.Errorf("create anthropic request: %w", err)
 	}
 	httpReq.Header.Set("content-type", "application/json")
 	httpReq.Header.Set("x-api-key", c.apiKey)
@@ -66,29 +69,86 @@ func (c *AnthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("anthropic request failed: %w", err)
+		return nil, fmt.Errorf("anthropic request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		data, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("anthropic status %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		msg := extractErrorMessage(data)
+		return nil, fmt.Errorf("anthropic error (%d): %s", resp.StatusCode, msg)
 	}
-	return parseSSE(resp.Body, func(data string) error {
-		if strings.TrimSpace(data) == "[DONE]" {
-			return emit(Event{Done: true})
-		}
+
+	// Stateful accumulation for tool_use blocks
+	toolUseAccum := map[int]*ToolCallEvent{} // index → accumulated call
+	var textContent strings.Builder
+	var stopReason string
+
+	parseErr := parseSSE(resp.Body, func(data string) error {
 		var event anthropicEvent
 		if err := json.Unmarshal([]byte(data), &event); err != nil {
 			return nil
 		}
-		if event.Type == "content_block_delta" && event.Delta.Text != "" {
-			return emit(Event{Text: event.Delta.Text})
-		}
-		if event.Type == "message_stop" {
-			return emit(Event{Done: true})
+		switch event.Type {
+		case "content_block_start":
+			if event.ContentBlock != nil && event.ContentBlock.Type == "tool_use" {
+				toolUseAccum[event.Index] = &ToolCallEvent{
+					ID:   event.ContentBlock.ID,
+					Name: event.ContentBlock.Name,
+				}
+			}
+		case "content_block_delta":
+			if event.Delta != nil {
+				if event.Delta.Type == "text_delta" && event.Delta.Text != "" {
+					textContent.WriteString(event.Delta.Text)
+					if err := handler(Event{Text: event.Delta.Text}); err != nil {
+						return err
+					}
+				}
+				if event.Delta.Type == "input_json_delta" && event.Delta.PartialJSON != "" {
+					acc, ok := toolUseAccum[event.Index]
+					if ok {
+						acc.Input += event.Delta.PartialJSON
+					}
+				}
+			}
+		case "message_start":
+			if event.Message != nil && event.Message.StopReason != "" {
+				stopReason = event.Message.StopReason
+			}
+		case "message_delta":
+			// Anthropic may send stop_reason in message_delta as well
+			// Parse delta for stop_reason
+			var deltaEvent struct {
+				Delta struct {
+					StopReason string `json:"stop_reason"`
+				} `json:"delta"`
+			}
+			if err := json.Unmarshal([]byte(data), &deltaEvent); err == nil && deltaEvent.Delta.StopReason != "" {
+				stopReason = deltaEvent.Delta.StopReason
+			}
+		case "message_stop":
+			// Nothing extra to do
 		}
 		return nil
 	})
+	if parseErr != nil {
+		return nil, parseErr
+	}
+
+	sr := &StreamResponse{
+		TextContent: textContent.String(),
+		StopReason:  stopReason,
+	}
+	for i := 0; i < len(toolUseAccum); i++ {
+		if tc, ok := toolUseAccum[i]; ok {
+			sr.ToolCalls = append(sr.ToolCalls, *tc)
+		}
+	}
+
+	if err := handler(Event{Done: true}); err != nil {
+		return nil, err
+	}
+	return sr, nil
 }
 
 func parseSSE(reader io.Reader, handle func(data string) error) error {

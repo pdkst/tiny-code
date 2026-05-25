@@ -1,0 +1,12 @@
+{
+  "anthropic": {
+    "type": "anthropic",
+    "api_key": "",
+    "base_url": "https://api.anthropic.com"
+  },
+  "openai": {
+    "type": "openai",
+    "api_key": "",
+    "base_url": "https://api.openai.com/v1"
+  }
+}
