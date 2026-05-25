@@ -3,6 +3,6 @@
 .tinycode/sessions/
 .tinycode/state/
 .tinycode/tmp-write-test.txt
-tiny-code
+/tiny-code
 configs/config.json
 configs/keys.json
