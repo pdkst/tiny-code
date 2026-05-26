@@ -165,15 +165,8 @@ func buildStatus(model, workspace, mode string) string {
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(
 		textinput.Blink,
-		m.waitForEvent(),
 		m.loadSessionsCmd(),
 	)
-}
-
-func (m Model) waitForEvent() tea.Cmd {
-	return func() tea.Msg {
-		return <-m.events
-	}
 }
 
 func (m Model) loadSessionsCmd() tea.Cmd {
@@ -322,12 +315,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.busy && m.currentResponse == "" {
 			m.thinkingPhase = (m.thinkingPhase + 1) % 3
 			m.updateViewport()
-			return m, tea.Batch(m.waitForEvent(), m.startThinkingTick())
+			return m, m.startThinkingTick()
 		}
-		return m, m.waitForEvent()
+		return m, nil
 	case sessionsLoadedMsg:
 		m.sessionList = msg.sessions
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -335,7 +328,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		viewportHeight := max(5, msg.Height-statusBarHeight-inputBoxHeight)
 		m.viewport = viewport.New(msg.Width-4, viewportHeight)
 		m.updateViewport()
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyMsg:
 		// Overlay mode dispatch
 		if m.overlay != overlayNone {
@@ -349,7 +342,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case outputMsg:
 		m.currentResponse += string(msg)
 		m.updateViewport()
-		return m, m.waitForEvent()
+		return m, nil
 	case toolMsg:
 		m.appendLine(session.Line{
 			Type:       "tool",
@@ -363,14 +356,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pending = msg.call.Pending
 			m.appendLine(session.Line{Type: "pending", Content: msg.call.Pending.Diff})
 		}
-		return m, m.waitForEvent()
+		return m, nil
 	case errMsg:
 		m.busy = false
 		m.cancel = nil
 		m.currentResponse = ""
 		m.appendLine(session.Line{Type: "error", Content: msg.err.Error()})
 		m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) + " error"
-		return m, m.waitForEvent()
+		return m, nil
 	case doneMsg:
 		m.busy = false
 		m.cancel = nil
@@ -380,12 +373,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendLine(session.Line{Type: "assistant", Content: content})
 		}
 		m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
-		return m, m.waitForEvent()
+		return m, nil
 	}
 
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
-	return m, tea.Batch(cmd, m.waitForEvent())
+	return m, cmd
 }
 
 // --- overlay key dispatch ---
@@ -401,7 +394,7 @@ func (m Model) handleOverlayKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case overlayProvider:
 		return m.handleConfigKeys(msg)
 	}
-	return m, m.waitForEvent()
+	return m, nil
 }
 
 // --- normal key handling (no overlay active) ---
@@ -413,7 +406,7 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case tea.KeyShiftTab:
 		if !m.busy && m.input.Value() == "" {
 			m.updateMode(string(safety.NextMode(m.state.Mode)))
-			return m, m.waitForEvent()
+			return m, nil
 		}
 	case tea.KeyEsc:
 		if m.cancel != nil {
@@ -424,18 +417,18 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.state.Interrupted = true
 			m.appendLine(session.Line{Type: "system", Content: "[interrupt] cancelled"})
 			m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) + " interrupted"
-			return m, m.waitForEvent()
+			return m, nil
 		}
 		if m.slashOpen {
 			m.closeSlashCompletion()
-			return m, m.waitForEvent()
+			return m, nil
 		}
 	case tea.KeyUp:
 		m.viewport.LineUp(1)
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyDown:
 		m.viewport.LineDown(1)
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyEnter:
 		return m.handleEnterKey()
 	}
@@ -443,7 +436,7 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	m.refreshSlashCompletion()
-	return m, tea.Batch(cmd, m.waitForEvent())
+	return m, cmd
 }
 
 // --- Enter key handling ---
@@ -463,7 +456,7 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 			if lastToolIdx >= 0 && m.viewport.AtBottom() {
 				m.expandedTools[lastToolIdx] = !m.expandedTools[lastToolIdx]
 				m.updateViewport()
-				return m, m.waitForEvent()
+				return m, nil
 			}
 		}
 	}
@@ -482,16 +475,16 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 		}
 		m.pending = nil
 		m.input.SetValue("")
-		return m, m.waitForEvent()
+		return m, nil
 	}
 
 	if m.busy {
-		return m, m.waitForEvent()
+		return m, nil
 	}
 
 	value := strings.TrimSpace(m.input.Value())
 	if value == "" {
-		return m, m.waitForEvent()
+		return m, nil
 	}
 
 	// Handle slash commands
@@ -528,18 +521,18 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 	case slash.ActionShowModes:
 		m.openOverlay(overlayMode)
 		m.modeIndex = 0
-		return m, m.waitForEvent()
+		return m, nil
 	case slash.ActionShowModelList:
 		m.openOverlay(overlayModel)
 		m.modelIndex = 0
-		return m, m.waitForEvent()
+		return m, nil
 	case slash.ActionShowProviders:
 		m.openOverlay(overlayProvider)
 		m.configStep = 1
 		m.configProvider = ""
 		m.providerIndex = 0
 		m.input.Placeholder = ""
-		return m, m.waitForEvent()
+		return m, nil
 	}
 
 	// /new command
@@ -554,7 +547,7 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 		}
 		m.closeSlashCompletion()
 		m.input.SetValue("")
-		return m, m.waitForEvent()
+		return m, nil
 	}
 
 	// /clear command
@@ -563,7 +556,7 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 		m.updateViewport()
 		m.closeSlashCompletion()
 		m.input.SetValue("")
-		return m, m.waitForEvent()
+		return m, nil
 	}
 
 	// Fallback: append slash output line
@@ -576,7 +569,7 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 	if result.Exit {
 		return m, tea.Quit
 	}
-	return m, m.waitForEvent()
+	return m, nil
 }
 
 // --- agent launch ---
@@ -597,7 +590,7 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 	m.input.SetValue("")
 	if m.cfg.APIKey() == "" {
 		m.appendLine(session.Line{Type: "error", Content: "api_key not configured - set it in ~/.tinycode/keys.json or env TINY_CODE_API_KEY"})
-		return m, m.waitForEvent()
+		return m, nil
 	}
 	m.busy = true
 	m.interrupted = false
@@ -618,7 +611,7 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 		}
 		m.events <- doneMsg{}
 	}(value)
-	return m, tea.Batch(m.waitForEvent(), m.startThinkingTick())
+	return m, m.startThinkingTick()
 }
 
 // --- overlay key handlers ---
@@ -627,18 +620,18 @@ func (m Model) handleSessionKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEsc, tea.KeyCtrlC:
 		m.closeOverlay()
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyUp:
 		if m.sessionIndex > 0 {
 			m.sessionIndex--
 		}
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyDown:
 		maxIndex := len(m.sessionList)
 		if m.sessionIndex < maxIndex {
 			m.sessionIndex++
 		}
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyEnter:
 		// index 0 = new session, index 1+ = existing session
 		if m.sessionIndex == 0 {
@@ -662,59 +655,59 @@ func (m Model) handleSessionKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.closeOverlay()
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyRunes:
 		if len(msg.Runes) == 1 && msg.Runes[0] == 'q' {
 			m.closeOverlay()
-			return m, m.waitForEvent()
+			return m, nil
 		}
 	}
-	return m, m.waitForEvent()
+	return m, nil
 }
 
 func (m Model) handleModeKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEsc, tea.KeyCtrlC:
 		m.closeOverlay()
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyUp:
 		if m.modeIndex > 0 {
 			m.modeIndex--
 		}
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyDown:
 		if m.modeIndex < len(modeList)-1 {
 			m.modeIndex++
 		}
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyEnter:
 		m.updateMode(modeList[m.modeIndex])
 		m.closeOverlay()
-		return m, m.waitForEvent()
+		return m, nil
 	}
-	return m, m.waitForEvent()
+	return m, nil
 }
 
 func (m Model) handleModelKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	models := m.cfg.Models()
 	if len(models) == 0 {
 		m.closeOverlay()
-		return m, m.waitForEvent()
+		return m, nil
 	}
 	switch msg.Type {
 	case tea.KeyEsc, tea.KeyCtrlC:
 		m.closeOverlay()
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyUp:
 		if m.modelIndex > 0 {
 			m.modelIndex--
 		}
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyDown:
 		if m.modelIndex < len(models)-1 {
 			m.modelIndex++
 		}
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyEnter:
 		selectedModel := models[m.modelIndex]
 		m.cfg.Model.Name = selectedModel
@@ -724,9 +717,9 @@ func (m Model) handleModelKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save config: %v", err)})
 		}
 		m.closeOverlay()
-		return m, m.waitForEvent()
+		return m, nil
 	}
-	return m, m.waitForEvent()
+	return m, nil
 }
 
 func (m Model) handleConfigKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -735,37 +728,37 @@ func (m Model) handleConfigKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		providers := m.cfg.ProviderList()
 		if len(providers) == 0 {
 			m.closeOverlay()
-			return m, m.waitForEvent()
+			return m, nil
 		}
 		switch msg.Type {
 		case tea.KeyEsc, tea.KeyCtrlC:
 			m.closeOverlay()
-			return m, m.waitForEvent()
+			return m, nil
 		case tea.KeyUp:
 			if m.providerIndex > 0 {
 				m.providerIndex--
 			}
-			return m, m.waitForEvent()
+			return m, nil
 		case tea.KeyDown:
 			if m.providerIndex < len(providers)-1 {
 				m.providerIndex++
 			}
-			return m, m.waitForEvent()
+			return m, nil
 		case tea.KeyEnter:
 			selected := providers[m.providerIndex]
 			m.configProvider = selected
 			m.configStep = 2
 			m.input.SetValue("")
 			m.input.Placeholder = "Enter base URL (optional, Enter to skip)"
-			return m, m.waitForEvent()
+			return m, nil
 		}
-		return m, m.waitForEvent()
+		return m, nil
 
 	case 2: // Entering base URL
 		switch msg.Type {
 		case tea.KeyEsc, tea.KeyCtrlC:
 			m.closeOverlay()
-			return m, m.waitForEvent()
+			return m, nil
 		case tea.KeyEnter:
 			url := strings.TrimSpace(m.input.Value())
 			if url != "" {
@@ -774,17 +767,17 @@ func (m Model) handleConfigKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.configStep = 3
 			m.input.SetValue("")
 			m.input.Placeholder = "Enter API key"
-			return m, m.waitForEvent()
+			return m, nil
 		}
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
-		return m, tea.Batch(cmd, m.waitForEvent())
+		return m, cmd
 
 	case 3: // Entering API key
 		switch msg.Type {
 		case tea.KeyEsc, tea.KeyCtrlC:
 			m.closeOverlay()
-			return m, m.waitForEvent()
+			return m, nil
 		case tea.KeyEnter:
 			key := strings.TrimSpace(m.input.Value())
 			if key != "" {
@@ -809,13 +802,13 @@ func (m Model) handleConfigKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.closeOverlay()
 			m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
-			return m, m.waitForEvent()
+			return m, nil
 		}
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
-		return m, tea.Batch(cmd, m.waitForEvent())
+		return m, cmd
 	}
-	return m, m.waitForEvent()
+	return m, nil
 }
 
 // --- slash completion ---
@@ -824,21 +817,21 @@ func (m Model) handleSlashKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyTab:
 		m.applyCurrentSlashSuggestion()
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyUp:
 		if m.slashIndex > 0 {
 			m.slashIndex--
 			m.slashRender = buildSlashRender(m.slashSuggestions, m.slashIndex)
 		}
-		return m, m.waitForEvent()
+		return m, nil
 	case tea.KeyDown:
 		if m.slashIndex < len(m.slashSuggestions)-1 {
 			m.slashIndex++
 			m.slashRender = buildSlashRender(m.slashSuggestions, m.slashIndex)
 		}
-		return m, m.waitForEvent()
+		return m, nil
 	}
-	return m, m.waitForEvent()
+	return m, nil
 }
 
 func (m *Model) refreshSlashCompletion() {
@@ -1060,9 +1053,28 @@ func Run(ctx context.Context, runner Runner, manager SessionManager, store Sessi
 	}
 	// Start with a new session on every launch
 	_, _ = manager.NewSession(state.Mode, state.Model, state.Workspace)
+	model := NewModel(ctx, runner, manager, store, applier, state, cfg)
 	options := []tea.ProgramOption{tea.WithInput(os.Stdin), tea.WithOutput(os.Stdout), tea.WithAltScreen()}
-	program := tea.NewProgram(NewModel(ctx, runner, manager, store, applier, state, cfg), options...)
+	program := tea.NewProgram(model, options...)
+
+	// Start event pump goroutine: reads from m.events and delivers messages
+	// to Bubbletea via program.Send(). This replaces the old waitForEvent()
+	// pattern which created duplicate goroutines that caused streaming
+	// character ordering issues.
+	pumpCtx, pumpCancel := context.WithCancel(ctx)
+	go func() {
+		for {
+			select {
+			case <-pumpCtx.Done():
+				return
+			case msg := <-model.events:
+				program.Send(msg)
+			}
+		}
+	}()
+
 	_, err := program.Run()
+	pumpCancel()
 	return err
 }
 
