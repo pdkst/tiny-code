@@ -16,6 +16,7 @@ type Line struct {
 	Type       string    `json:"type"`        // "user", "assistant", "tool", "slash", "system", "clear"
 	Content    string    `json:"content"`     // main content
 	ToolName   string    `json:"tool_name"`   // only for tool type
+	ToolInput  string    `json:"tool_input"`  // tool call input parameters (JSON or text)
 	ToolOutput string    `json:"tool_output"` // tool execution output
 	Duration   string    `json:"duration"`    // tool execution duration
 	Failed     bool      `json:"failed"`      // tool execution failed

@@ -3,6 +3,7 @@ package tui
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -251,14 +252,15 @@ func (m *Model) renderLines() string {
 			if line.Failed {
 				toolStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 			}
-			toolLine := toolStyle.PaddingLeft(2).Render(fmt.Sprintf("%s (%s) %s", line.ToolName, line.Duration, indicator))
+			summary := toolInputSummary(line.ToolName, line.ToolInput)
+				toolLine := toolStyle.PaddingLeft(2).Render(fmt.Sprintf("%s %s (%s) %s", line.ToolName, summary, line.Duration, indicator))
 			result = append(result, dot+" "+toolLine)
 			if m.expandedTools[i] && line.ToolOutput != "" {
 				outputStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4)
 				if line.Failed {
 					outputStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9")).PaddingLeft(4)
 				}
-				result = append(result, outputStyle.Render(line.ToolOutput))
+				result = append(result, outputStyle.Render(truncateOutput(line.ToolOutput, 5)))
 			}
 		case "slash":
 			result = append(result, lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render(line.Content))
@@ -347,6 +349,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.appendLine(session.Line{
 			Type:       "tool",
 			ToolName:   msg.call.Name,
+			ToolInput:  msg.call.Input,
 			Duration:   msg.call.Duration.String(),
 			ToolOutput: msg.call.Output,
 			Failed:     !msg.call.Succeeded,
@@ -1035,6 +1038,71 @@ func min(a int, b int) int {
 		return a
 	}
 	return b
+}
+
+// --- tool display helpers ---
+
+// toolInputSummary extracts a concise display string from tool name + input.
+func toolInputSummary(name, input string) string {
+	if input == "" {
+		return ""
+	}
+	var raw map[string]interface{}
+	if err := json.Unmarshal([]byte(input), &raw); err == nil {
+		switch name {
+		case "run_shell":
+			if cmd, ok := raw["command"].(string); ok {
+				return truncStr(cmd, 40)
+			}
+		case "read_file", "write_file", "edit_file", "list_files":
+			if path, ok := raw["path"].(string); ok {
+				return truncStr(path, 40)
+			}
+		case "search_text":
+			if needle, ok := raw["needle"].(string); ok {
+				return truncStr(needle, 40)
+			}
+		case "sub_agent":
+			if task, ok := raw["task"].(string); ok {
+				return truncStr(task, 30)
+			}
+		}
+		for k, v := range raw {
+			s := fmt.Sprintf("%v", v)
+			return truncStr(k+"="+s, 40)
+		}
+	}
+	switch name {
+	case "run_shell":
+		trimmed := strings.TrimSpace(input)
+		if strings.HasPrefix(trimmed, "!") {
+			return truncStr(strings.TrimSpace(strings.TrimPrefix(trimmed, "!")), 40)
+		}
+		return truncStr(trimmed, 40)
+	case "read_file", "write_file", "edit_file", "search_text":
+		parts := strings.SplitN(strings.TrimSpace(input), " ", 2)
+		if len(parts) >= 2 {
+			return truncStr(parts[1], 40)
+		}
+	}
+	return truncStr(input, 40)
+}
+
+func truncStr(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
+}
+
+// truncateOutput keeps the first N lines and shows remaining count.
+func truncateOutput(output string, maxLines int) string {
+	lines := strings.Split(output, "\n")
+	if len(lines) <= maxLines {
+		return output
+	}
+	remaining := len(lines) - maxLines
+	return strings.Join(lines[:maxLines], "\n") + fmt.Sprintf("\n... (%d more lines)", remaining)
 }
 
 func isTerminal() bool {
