@@ -237,30 +237,31 @@ func (m *Model) renderLines() string {
 			userStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2)
 			result = append(result, whiteDot+" "+userStyle.Render(line.Content))
 		case "assistant":
-			assistantStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2)
+			contentWidth := max(20, m.viewport.Width-4)
+			assistantStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2).Width(contentWidth)
 			result = append(result, whiteDot+" "+assistantStyle.Render(line.Content))
 		case "tool":
 			dot := greenDot
 			if line.Failed {
 				dot = redDot
 			}
-			indicator := "▶"
-			if m.expandedTools[i] {
-				indicator = "▼"
-			}
 			toolStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
 			if line.Failed {
 				toolStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 			}
 			summary := toolInputSummary(line.ToolName, line.ToolInput)
-				toolLine := toolStyle.PaddingLeft(2).Render(fmt.Sprintf("%s %s (%s) %s", line.ToolName, summary, line.Duration, indicator))
+			toolLine := toolStyle.PaddingLeft(2).Render(fmt.Sprintf("%s(%s) %s", line.ToolName, summary, line.Duration))
 			result = append(result, dot+" "+toolLine)
-			if m.expandedTools[i] && line.ToolOutput != "" {
+			if line.ToolOutput != "" {
 				outputStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4)
 				if line.Failed {
 					outputStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9")).PaddingLeft(4)
 				}
-				result = append(result, outputStyle.Render(truncateOutput(line.ToolOutput, 5)))
+				if m.expandedTools[i] {
+					result = append(result, outputStyle.Render(line.ToolOutput))
+				} else {
+					result = append(result, outputStyle.Render(truncateOutput(line.ToolOutput, 5)))
+				}
 			}
 		case "slash":
 			result = append(result, lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render(line.Content))
@@ -277,7 +278,8 @@ func (m *Model) renderLines() string {
 	}
 	// Show streaming response as a temporary line
 	if m.currentResponse != "" {
-		assistantStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2)
+		contentWidth := max(20, m.viewport.Width-4)
+		assistantStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2).Width(contentWidth)
 		result = append(result, whiteDot+" "+assistantStyle.Render(m.currentResponse))
 	} else if m.busy {
 		dots := strings.Repeat(".", m.thinkingPhase+1)
@@ -346,6 +348,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.updateViewport()
 		return m, nil
 	case toolMsg:
+		// Finalize any pending streaming text before appending the tool line,
+		// so the text appears above the tool call in correct order.
+		if m.currentResponse != "" {
+			content := m.currentResponse
+			m.currentResponse = ""
+			m.appendLine(session.Line{Type: "assistant", Content: content})
+		}
 		m.appendLine(session.Line{
 			Type:       "tool",
 			ToolName:   msg.call.Name,
