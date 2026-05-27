@@ -257,10 +257,17 @@ func (m *Model) renderLines() string {
 				if line.Failed {
 					outputStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 				}
+				outputText := truncateOutput(line.ToolOutput, 5)
 				if m.expandedTools[i] {
-					result = append(result, "  ⎿ "+outputStyle.Render(line.ToolOutput))
-				} else {
-					result = append(result, "  ⎿ "+outputStyle.Render(truncateOutput(line.ToolOutput, 5)))
+					outputText = line.ToolOutput
+				}
+				outputLines := strings.Split(outputText, "\n")
+				for j, ol := range outputLines {
+					if j == 0 {
+						result = append(result, "  ⎿ "+outputStyle.Render(ol))
+					} else {
+						result = append(result, "    "+outputStyle.Render(ol))
+					}
 				}
 			}
 		case "slash":
