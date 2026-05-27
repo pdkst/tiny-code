@@ -29,6 +29,13 @@ func (s stubRunner) Run(ctx context.Context, state *session.State, input string,
 	return emit("ok")
 }
 
+func (s stubRunner) Continue(ctx context.Context, state *session.State, onTool func(agent.ToolCall), emit func(string) error) error {
+	_ = ctx
+	_ = state
+	_ = onTool
+	return emit("continued")
+}
+
 type stubManager struct {
 	sessions  []session.Session
 	current   *session.Session

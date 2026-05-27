@@ -467,6 +467,84 @@ func (s *State) AppendToolResult(toolUseID, name, content string, isError bool) 
 	s.UpdatedAt = time.Now()
 }
 
+func (s *State) UpdateToolResult(toolUseID string, content string, isError bool) {
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		if s.Messages[i].ToolResult != nil && s.Messages[i].ToolResult.ToolUseID == toolUseID {
+			s.Messages[i].ToolResult.Content = content
+			s.Messages[i].ToolResult.IsError = isError
+			s.UpdatedAt = time.Now()
+			return
+		}
+	}
+}
+
+// LinesToMessages converts session history Lines back to State Messages,
+// so that switching to a historical session restores the LLM conversation context.
+func LinesToMessages(lines []Line) []Message {
+	var messages []Message
+	toolIDCounter := 0
+	i := 0
+	for i < len(lines) {
+		line := lines[i]
+		switch line.Type {
+		case "user":
+			messages = append(messages, Message{Role: "user", Content: line.Content, CreatedAt: line.Timestamp})
+			i++
+		case "assistant":
+			content := line.Content
+			var toolCalls []ToolCallRecord
+			var toolResults []Message
+			// Look ahead for consecutive tool lines — they belong to this assistant response
+			j := i + 1
+			for j < len(lines) && lines[j].Type == "tool" {
+				id := fmt.Sprintf("hist_%d", toolIDCounter)
+				toolIDCounter++
+				tl := lines[j]
+				toolCalls = append(toolCalls, ToolCallRecord{ID: id, Name: tl.ToolName, Input: tl.ToolInput})
+				toolResults = append(toolResults, Message{
+					Role:       "user",
+					ToolResult: &ToolResultRecord{ToolUseID: id, Name: tl.ToolName, Content: tl.ToolOutput, IsError: tl.Failed},
+					CreatedAt:  tl.Timestamp,
+				})
+				j++
+			}
+			messages = append(messages, Message{Role: "assistant", Content: content, ToolCalls: toolCalls, CreatedAt: line.Timestamp})
+			messages = append(messages, toolResults...)
+			i = j
+		case "tool":
+			// Standalone tool call (no preceding assistant text line)
+			id := fmt.Sprintf("hist_%d", toolIDCounter)
+			toolIDCounter++
+			messages = append(messages, Message{
+				Role:      "assistant",
+				ToolCalls: []ToolCallRecord{{ID: id, Name: line.ToolName, Input: line.ToolInput}},
+				CreatedAt: line.Timestamp,
+			})
+			messages = append(messages, Message{
+				Role:       "user",
+				ToolResult: &ToolResultRecord{ToolUseID: id, Name: line.ToolName, Content: line.ToolOutput, IsError: line.Failed},
+				CreatedAt:  line.Timestamp,
+			})
+			i++
+		case "slash":
+			messages = append(messages, Message{Role: "user", Content: line.Content, CreatedAt: line.Timestamp})
+			i++
+		case "system":
+			messages = append(messages, Message{Role: "assistant", Content: line.Content, CreatedAt: line.Timestamp})
+			i++
+		case "error":
+			messages = append(messages, Message{Role: "assistant", Content: "Error: " + line.Content, CreatedAt: line.Timestamp})
+			i++
+		case "pending":
+			i++
+		case "clear":
+			messages = nil
+			i++
+		}
+	}
+	return messages
+}
+
 func (s *State) Clear() {
 	s.Messages = nil
 	s.Interrupted = false

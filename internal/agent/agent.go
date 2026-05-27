@@ -50,6 +50,17 @@ func (a *Agent) Run(ctx context.Context, state *session.State, input string, onT
 		return err
 	}
 
+	return a.runAgenticLoop(ctx, state, onTool, emit)
+}
+
+// Continue resumes the agentic loop after a pending write is resolved.
+// Unlike Run, it does not add a new user message — the state already contains
+// the updated tool result from the pending write resolution.
+func (a *Agent) Continue(ctx context.Context, state *session.State, onTool func(ToolCall), emit func(string) error) error {
+	return a.runAgenticLoop(ctx, state, onTool, emit)
+}
+
+func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool func(ToolCall), emit func(string) error) error {
 	// Build tool definitions from Registry
 	toolDefs := a.buildToolDefs()
 
@@ -193,7 +204,7 @@ func (a *Agent) tryTool(ctx context.Context, input string, onTool func(ToolCall)
 		if len(parts) < 2 {
 			return true, record("search_text", trimmed, "", nil, fmt.Errorf("missing keyword"))
 		}
-		results, err := a.deps.Files.SearchText(ctx, a.deps.Files.Workspace(), parts[1])
+		results, err := a.deps.Files.SearchText(ctx, a.deps.Files.Workspace(), parts[1], "", false)
 		return true, record("search_text", trimmed, strings.Join(results, "\n"), nil, err)
 	case "@write":
 		if len(parts) < 2 {
@@ -203,8 +214,8 @@ func (a *Agent) tryTool(ctx context.Context, input string, onTool func(ToolCall)
 		if !ok {
 			return true, record("write_file", trimmed, "", nil, fmt.Errorf("invalid payload, use @write path|content"))
 		}
-		preview, err := a.deps.Files.PreviewWrite(path, content)
-		pending := &tools.PendingWrite{Path: path, Content: content, Diff: preview.Diff}
+		preview, isNew, err := a.deps.Files.PreviewWrite(path, content)
+		pending := &tools.PendingWrite{Path: path, Content: content, Diff: preview.Diff, IsNew: isNew}
 		return true, record("write_file", trimmed, preview.Diff, pending, err)
 	case "@edit":
 		if len(parts) < 2 {
@@ -310,6 +321,10 @@ func (a *Agent) executeToolCall(ctx context.Context, tc llm.ToolCallEvent, onToo
 		Duration:  duration,
 		Succeeded: !result.Failed && err == nil,
 		Pending:   result.Pending,
+	}
+	// Annotate PendingWrite with the tool_use ID so TUI can update the tool result in state
+	if result.Pending != nil {
+		result.Pending.ToolUseID = tc.ID
 	}
 	if onTool != nil {
 		onTool(call)

@@ -48,13 +48,13 @@ func (t *WriteFileTool) Parameters() ToolParams {
 	}
 }
 func (t *WriteFileTool) Execute(ctx context.Context, input map[string]string) (ToolResult, error) {
-	preview, err := t.files.PreviewWrite(input["path"], input["content"])
+	preview, isNew, err := t.files.PreviewWrite(input["path"], input["content"])
 	if err != nil {
 		return ToolResult{Output: err.Error(), Failed: true}, nil
 	}
 	return ToolResult{
 		Output:  preview.Diff,
-		Pending: &PendingWrite{Path: input["path"], Content: input["content"], Diff: preview.Diff},
+		Pending: &PendingWrite{Path: input["path"], Content: input["content"], Diff: preview.Diff, IsNew: isNew},
 	}, nil
 }
 

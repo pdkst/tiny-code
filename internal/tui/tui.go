@@ -37,7 +37,10 @@ const (
 	overlayMode
 	overlayModel
 	overlayProvider
+	overlayPending
 )
+
+var pendingOptions = []string{"Apply", "Cancel", "Custom input"}
 
 // Shared styles for list rendering (avoid re-creating per render cycle)
 var (
@@ -56,6 +59,7 @@ var modeList = []string{"read", "write", "plan", "bypass"}
 
 type Runner interface {
 	Run(context.Context, *session.State, string, func(agent.ToolCall), func(string) error) error
+	Continue(context.Context, *session.State, func(agent.ToolCall), func(string) error) error
 }
 
 type SessionManager interface {
@@ -125,6 +129,8 @@ type Model struct {
 	expandedTools   map[int]bool
 	currentResponse string
 	thinkingPhase  int
+	// Pending write overlay
+	pendingIndex int
 }
 
 type outputMsg string
@@ -253,7 +259,7 @@ func (m *Model) renderLines() string {
 			toolLine := toolStyle.PaddingLeft(2).Render(fmt.Sprintf("%s(%s)", line.ToolName, summary))
 			result = append(result, dot+" "+toolLine)
 			if line.ToolOutput != "" {
-				outputStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+				outputStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("7"))
 				if line.Failed {
 					outputStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 				}
@@ -263,10 +269,12 @@ func (m *Model) renderLines() string {
 				}
 				outputLines := strings.Split(outputText, "\n")
 				for j, ol := range outputLines {
+					// Diff lines: color by prefix
+					rendered := renderDiffLine(ol, outputStyle)
 					if j == 0 {
-						result = append(result, "  ⎿ "+outputStyle.Render(ol))
+						result = append(result, "  ⎿ "+rendered)
 					} else {
-						result = append(result, "    "+outputStyle.Render(ol))
+						result = append(result, "    "+rendered)
 					}
 				}
 			}
@@ -280,7 +288,6 @@ func (m *Model) renderLines() string {
 			result = append(result, redDot+" "+styleError.PaddingLeft(2).Render(line.Content))
 		case "pending":
 			result = append(result, line.Content)
-			result = append(result, lipgloss.NewStyle().Foreground(lipgloss.Color("14")).Render("apply diff? input y/n"))
 		}
 	}
 	// Show streaming response as a temporary line
@@ -372,8 +379,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		})
 		m.expandedTools[len(m.manager.CurrentLines())-1] = false
 		if msg.call.Pending != nil {
-			m.pending = msg.call.Pending
-			m.appendLine(session.Line{Type: "pending", Content: msg.call.Pending.Diff})
+			if msg.call.Pending.IsNew {
+				if err := m.applier.ApplyWrite(msg.call.Pending.Path, msg.call.Pending.Content); err != nil {
+					m.appendLine(session.Line{Type: "error", Content: err.Error()})
+				} else {
+					m.appendLine(session.Line{Type: "system", Content: "file created: " + msg.call.Pending.Path})
+				}
+			} else {
+				m.pending = msg.call.Pending
+				m.pendingIndex = 0
+				m.appendLine(session.Line{Type: "pending", Content: msg.call.Pending.Diff})
+				m.openOverlay(overlayPending)
+			}
 		}
 		return m, nil
 	case errMsg:
@@ -412,6 +429,8 @@ func (m Model) handleOverlayKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleModelKeys(msg)
 	case overlayProvider:
 		return m.handleConfigKeys(msg)
+	case overlayPending:
+		return m.handlePendingKeys(msg)
 	}
 	return m, nil
 }
@@ -478,23 +497,6 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-	}
-
-	// Pending diff confirmation
-	if m.pending != nil {
-		value := strings.TrimSpace(strings.ToLower(m.input.Value()))
-		if value == "y" {
-			if err := m.applier.ApplyWrite(m.pending.Path, m.pending.Content); err != nil {
-				m.appendLine(session.Line{Type: "error", Content: err.Error()})
-			} else {
-				m.appendLine(session.Line{Type: "system", Content: "diff applied"})
-			}
-		} else {
-			m.appendLine(session.Line{Type: "system", Content: "diff cancelled"})
-		}
-		m.pending = nil
-		m.input.SetValue("")
-		return m, nil
 	}
 
 	if m.busy {
@@ -572,6 +574,7 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 	// /clear command
 	if value == "/clear" {
 		_ = m.manager.ClearCurrent()
+		m.state.Messages = nil
 		m.updateViewport()
 		m.closeSlashCompletion()
 		m.input.SetValue("")
@@ -658,8 +661,8 @@ func (m Model) handleSessionKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if err != nil {
 				m.appendLine(session.Line{Type: "error", Content: err.Error()})
 			} else {
-				m.state.Mode = sess.Mode
-				m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+				m.state.Messages = nil
+				m.updateMode(sess.Mode)
 				m.updateViewport()
 			}
 		} else if len(m.sessionList) > 0 && m.sessionIndex-1 < len(m.sessionList) {
@@ -668,8 +671,8 @@ func (m Model) handleSessionKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if err != nil {
 				m.appendLine(session.Line{Type: "error", Content: err.Error()})
 			} else {
-				m.state.Mode = sess.Mode
-				m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+				m.state.Messages = session.LinesToMessages(m.manager.CurrentLines())
+				m.updateMode(sess.Mode)
 				m.updateViewport()
 			}
 		}
@@ -682,6 +685,111 @@ func (m Model) handleSessionKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+// --- pending write overlay handler ---
+
+func (m Model) handlePendingKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyEsc:
+		// Esc = cancel pending, let user type freely (same as "Custom input")
+		m.handlePendingCancel()
+		return m, nil
+	case tea.KeyUp:
+		if m.pendingIndex > 0 {
+			m.pendingIndex--
+		}
+		return m, nil
+	case tea.KeyDown:
+		if m.pendingIndex < len(pendingOptions)-1 {
+			m.pendingIndex++
+		}
+		return m, nil
+	case tea.KeyEnter:
+		return m.handlePendingConfirm()
+	}
+	return m, nil
+}
+
+func (m Model) handlePendingConfirm() (tea.Model, tea.Cmd) {
+	selected := pendingOptions[m.pendingIndex]
+	pending := m.pending
+	m.pending = nil
+	m.pendingIndex = 0
+	m.closeOverlay()
+
+	switch selected {
+	case "Apply":
+		if err := m.applier.ApplyWrite(pending.Path, pending.Content); err != nil {
+			m.appendLine(session.Line{Type: "error", Content: err.Error()})
+			if pending.ToolUseID != "" {
+				m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("error: %s", err.Error()), true)
+			}
+		} else {
+			m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("wrote %s", pending.Path)})
+			if pending.ToolUseID != "" {
+				m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("wrote %s", pending.Path), false)
+			}
+		}
+		// Continue the agent loop for LLM-generated tool calls
+		if pending.ToolUseID != "" {
+			return m.startAgentContinue()
+		}
+		return m, nil
+	case "Cancel":
+		m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("cancelled write to %s", pending.Path)})
+		if pending.ToolUseID != "" {
+			m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("cancelled write to %s", pending.Path), false)
+			return m.startAgentContinue()
+		}
+		return m, nil
+	case "Custom input":
+		// Cancel pending, close overlay, let user type freely — no continuation
+		m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("cancelled write to %s", pending.Path)})
+		if pending.ToolUseID != "" {
+			m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("cancelled write to %s", pending.Path), false)
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m Model) handlePendingCancel() {
+	path := ""
+	if m.pending != nil {
+		path = m.pending.Path
+	}
+	m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("cancelled write to %s", path)})
+	if m.pending != nil && m.pending.ToolUseID != "" {
+		m.state.UpdateToolResult(m.pending.ToolUseID, fmt.Sprintf("cancelled write to %s", path), false)
+	}
+	m.pending = nil
+	m.pendingIndex = 0
+	m.closeOverlay()
+}
+
+func (m Model) startAgentContinue() (tea.Model, tea.Cmd) {
+	m.busy = true
+	m.currentResponse = ""
+	m.interrupted = false
+	m.state.Interrupted = false
+	m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) + " running"
+	runCtx, cancel := context.WithCancel(m.ctx)
+	m.cancel = cancel
+	go func() {
+		err := m.runner.Continue(runCtx, m.state, func(call agent.ToolCall) {
+			m.events <- toolMsg{call: call}
+		}, func(chunk string) error {
+			m.events <- outputMsg(chunk)
+			return nil
+		})
+		if err != nil {
+			m.events <- errMsg{err: err}
+			return
+		}
+		m.events <- doneMsg{}
+	}()
+	return m, m.startThinkingTick()
 }
 
 func (m Model) handleModeKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -907,6 +1015,31 @@ func (m Model) View() string {
 
 	// Overlay mode — render overlay content + input
 	if m.overlay != overlayNone {
+		// Pending overlay shows diff + choices above input, keeping history visible
+		if m.overlay == overlayPending {
+			bodyStyle := lipgloss.NewStyle().
+				Border(lipgloss.NormalBorder(), false, true, false, true).
+				BorderForeground(lipgloss.Color("62"))
+			body := bodyStyle.Render(m.viewport.View())
+			// Show the diff preview prominently with colored lines
+			diffView := ""
+			if m.pending != nil && m.pending.Diff != "" {
+				diffLines := strings.Split(m.pending.Diff, "\n")
+				var rendered []string
+				for _, dl := range diffLines {
+					rendered = append(rendered, renderDiffLine(dl, lipgloss.NewStyle().Foreground(lipgloss.Color("7"))))
+				}
+				diffStyle := lipgloss.NewStyle().Padding(0, 1)
+				diffView = diffStyle.Render(strings.Join(rendered, "\n"))
+			}
+			pendingChoices := renderSelectList("Pending write (↑↓ select, Enter confirm, Esc cancel):", pendingOptions, "", m.pendingIndex)
+			inputView = lipgloss.JoinVertical(lipgloss.Left, diffView, pendingChoices, inputView)
+			return lipgloss.JoinVertical(lipgloss.Left,
+				statusBar,
+				body,
+				inputView,
+			)
+		}
 		return lipgloss.JoinVertical(lipgloss.Left,
 			statusBar,
 			m.renderOverlay(),
@@ -942,6 +1075,8 @@ func (m Model) renderOverlay() string {
 		return renderSelectList("Select model (↑↓ select, Enter confirm, Esc cancel):", m.cfg.Models(), m.state.Model, m.modelIndex)
 	case overlayProvider:
 		return m.renderConfigStep()
+	case overlayPending:
+		return renderSelectList("Pending write (↑↓ select, Enter confirm, Esc cancel):", pendingOptions, "", m.pendingIndex)
 	}
 	return ""
 }
@@ -1059,6 +1194,25 @@ func min(a int, b int) int {
 // --- tool display helpers ---
 
 // toolInputSummary extracts a concise display string from tool name + input.
+// renderDiffLine renders a diff line with colored backgrounds:
+// lines starting with "-" get dark red background, "+" get dark green background,
+// other lines use the base style.
+func renderDiffLine(line string, baseStyle lipgloss.Style) string {
+	if strings.HasPrefix(line, "-") {
+		return lipgloss.NewStyle().
+			Foreground(lipgloss.Color("9")).
+			Background(lipgloss.Color("52")).
+			Render(line)
+	}
+	if strings.HasPrefix(line, "+") {
+		return lipgloss.NewStyle().
+			Foreground(lipgloss.Color("2")).
+			Background(lipgloss.Color("22")).
+			Render(line)
+	}
+	return baseStyle.Render(line)
+}
+
 func toolInputSummary(name, input string) string {
 	if input == "" {
 		return ""
@@ -1075,9 +1229,12 @@ func toolInputSummary(name, input string) string {
 				return truncStr(path, 40)
 			}
 		case "search_text":
-			if needle, ok := raw["needle"].(string); ok {
-				return truncStr(needle, 40)
+			needle, _ := raw["needle"].(string)
+			glob, _ := raw["glob"].(string)
+			if glob != "" {
+				return truncStr(fmt.Sprintf("%s in %s", needle, glob), 40)
 			}
+			return truncStr(needle, 40)
 		case "sub_agent":
 			if task, ok := raw["task"].(string); ok {
 				return truncStr(task, 30)
@@ -1179,17 +1336,39 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 			case "y":
 				if err := applier.ApplyWrite(pending.Path, pending.Content); err != nil {
 					fmt.Fprintf(output, "apply error: %v\n", err)
+					if pending.ToolUseID != "" {
+						state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("error: %v", err), true)
+					}
 				} else {
 					fmt.Fprintln(output, "diff applied")
+					if pending.ToolUseID != "" {
+						state.UpdateToolResult(pending.ToolUseID, "diff applied successfully", false)
+					}
 				}
+				pending = nil
+				// Continue the agent loop for LLM-generated tool calls
+				contPending := runLineModeContinue(ctx, runner, state, manager, applier, output)
+				if contPending != nil {
+					pending = contPending
+				}
+				continue
 			case "n":
 				fmt.Fprintln(output, "diff cancelled")
+				if pending.ToolUseID != "" {
+					state.UpdateToolResult(pending.ToolUseID, "cancelled by user", false)
+					pending = nil
+					contPending := runLineModeContinue(ctx, runner, state, manager, applier, output)
+					if contPending != nil {
+						pending = contPending
+					}
+					continue
+				}
+				pending = nil
+				continue
 			default:
 				fmt.Fprintln(output, "input y or n")
 				continue
 			}
-			pending = nil
-			continue
 		}
 
 		result := slash.Handle(line, state.Mode)
@@ -1223,7 +1402,15 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 				ToolOutput: call.Output,
 			})
 			if call.Pending != nil {
-				lastPending = call.Pending
+				if call.Pending.IsNew {
+					if err := applier.ApplyWrite(call.Pending.Path, call.Pending.Content); err != nil {
+						fmt.Fprintf(output, "create error: %v\n", err)
+					} else {
+						fmt.Fprintf(output, "file created: %s\n", call.Pending.Path)
+					}
+				} else {
+					lastPending = call.Pending
+				}
 			}
 		}, func(chunk string) error {
 			fmt.Fprint(output, chunk)
@@ -1237,8 +1424,45 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 		if lastPending != nil {
 			pending = lastPending
 			fmt.Fprintln(output, pending.Diff)
-			fmt.Fprintln(output, "apply diff? y/n")
+			fmt.Fprintln(output, "apply diff? [Y] apply  [N] cancel")
 		}
 	}
 	return scanner.Err()
+}
+
+// runLineModeContinue continues the agent loop after resolving a pending write in line mode.
+func runLineModeContinue(ctx context.Context, runner Runner, state *session.State, manager SessionManager, applier FileApplier, output *os.File) *tools.PendingWrite {
+	var lastPending *tools.PendingWrite
+	err := runner.Continue(ctx, state, func(call agent.ToolCall) {
+		fmt.Fprintf(output, "[tool] %s (%s)\n", call.Name, call.Duration)
+		_ = manager.AppendLine(session.Line{
+			Type:       "tool",
+			ToolName:   call.Name,
+			Duration:   call.Duration.String(),
+			ToolOutput: call.Output,
+		})
+		if call.Pending != nil {
+			if call.Pending.IsNew {
+				if err := applier.ApplyWrite(call.Pending.Path, call.Pending.Content); err != nil {
+					fmt.Fprintf(output, "create error: %v\n", err)
+				} else {
+					fmt.Fprintf(output, "file created: %s\n", call.Pending.Path)
+				}
+			} else {
+				lastPending = call.Pending
+			}
+		}
+	}, func(chunk string) error {
+		fmt.Fprint(output, chunk)
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(output, "error: %v\n", err)
+	}
+	fmt.Fprintln(output)
+	if lastPending != nil {
+		fmt.Fprintln(output, lastPending.Diff)
+		fmt.Fprintln(output, "apply diff? [Y] apply  [N] cancel")
+	}
+	return lastPending
 }

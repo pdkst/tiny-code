@@ -3,9 +3,11 @@ package tools
 import "strings"
 
 type PendingWrite struct {
-	Path    string
-	Content string
-	Diff    string
+	ToolUseID string // ID of the tool_use block that triggered this pending write
+	Path      string
+	Content   string
+	Diff      string
+	IsNew     bool // true when writing a new file that doesn't exist yet
 }
 
 func ParseWritePayload(input string) (string, string, bool) {
