@@ -250,17 +250,17 @@ func (m *Model) renderLines() string {
 				toolStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 			}
 			summary := toolInputSummary(line.ToolName, line.ToolInput)
-			toolLine := toolStyle.PaddingLeft(2).Render(fmt.Sprintf("%s(%s) %s", line.ToolName, summary, line.Duration))
+			toolLine := toolStyle.PaddingLeft(2).Render(fmt.Sprintf("%s(%s)", line.ToolName, summary))
 			result = append(result, dot+" "+toolLine)
 			if line.ToolOutput != "" {
-				outputStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4)
+				outputStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 				if line.Failed {
-					outputStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9")).PaddingLeft(4)
+					outputStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 				}
 				if m.expandedTools[i] {
-					result = append(result, outputStyle.Render(line.ToolOutput))
+					result = append(result, "  ⎿ "+outputStyle.Render(line.ToolOutput))
 				} else {
-					result = append(result, outputStyle.Render(truncateOutput(line.ToolOutput, 5)))
+					result = append(result, "  ⎿ "+outputStyle.Render(truncateOutput(line.ToolOutput, 5)))
 				}
 			}
 		case "slash":
@@ -1111,7 +1111,7 @@ func truncateOutput(output string, maxLines int) string {
 		return output
 	}
 	remaining := len(lines) - maxLines
-	return strings.Join(lines[:maxLines], "\n") + fmt.Sprintf("\n... (%d more lines)", remaining)
+	return strings.Join(lines[:maxLines], "\n") + fmt.Sprintf("\n  … +%d lines", remaining)
 }
 
 func isTerminal() bool {
