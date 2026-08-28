@@ -114,7 +114,7 @@ func testConfig() *config.Config {
 	cfg.ProviderModels = map[string][]string{
 		"anthropic": {"claude-sonnet-4-6", "claude-opus-4-7", "claude-haiku-4-5"},
 		"openai":    {"gpt-4o", "gpt-4-turbo"},
-		"glm":       {"glm-4-plus", "glm-4-flash", "glm-4-long"},
+		"glm":       {"glm-5.3", "glm-5.3-flash"},
 	}
 	return &cfg
 }

@@ -10,6 +10,7 @@ type HelpCommand struct{}
 func (c *HelpCommand) Name() string        { return "/help" }
 func (c *HelpCommand) Usage() string       { return "/help" }
 func (c *HelpCommand) Description() string { return "show available slash commands" }
+func (c *HelpCommand) Aliases() []string   { return []string{"/h"} }
 
 func (c *HelpCommand) Handle(input string) Result {
 	return Result{Handled: true, Output: helpOutput()}

@@ -11,12 +11,22 @@ type RenameCommand struct{}
 func (c *RenameCommand) Name() string        { return "/rename" }
 func (c *RenameCommand) Usage() string       { return "/rename <name>" }
 func (c *RenameCommand) Description() string { return "rename current session" }
+func (c *RenameCommand) Aliases() []string   { return nil }
 
 func (c *RenameCommand) Handle(input string) Result {
 	trimmed := strings.TrimSpace(input)
 	if strings.HasPrefix(trimmed, "/rename ") {
 		newName := strings.TrimSpace(strings.TrimPrefix(trimmed, "/rename "))
-		return Result{Handled: true, Output: fmt.Sprintf("renamed to: %s", newName), Data: newName}
+		return Result{
+			Handled: true,
+			Output:  fmt.Sprintf("renamed to: %s", newName),
+			Data:    newName,
+			Effect: func(ctx EffectContext) Result {
+				_ = ctx.RenameSession(newName)
+				ctx.UpdateStatus()
+				return Result{}
+			},
+		}
 	}
 	return Result{Handled: true, Output: "usage: /rename <name>"}
 }

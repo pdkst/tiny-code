@@ -34,10 +34,9 @@ func NewRegistry() *Registry {
 func (r *Registry) Register(cmd Command) {
 	name := cmd.Name()
 	r.commands[name] = cmd
-	// SessionCommand also registers history and resume as aliases
-	if name == "/session" {
-		r.aliases["/history"] = "/session"
-		r.aliases["/resume"] = "/session"
+	// Register command-defined aliases
+	for _, alias := range cmd.Aliases() {
+		r.aliases[alias] = name
 	}
 }
 
@@ -122,16 +121,22 @@ func (r *Registry) ApplySuggestion(input string, suggestion Suggestion) string {
 			return cmd.ApplySuggestion(trimmed, suggestion)
 		}
 	}
-	// Commands that take arguments need a trailing space after the name
-	if cmd, ok := r.commands[suggestion.Value]; ok && strings.Contains(cmd.Usage(), "<") {
-		return suggestion.Value + " "
+	// If suggestion is an alias, find the canonical command name
+	canonical := suggestion.Value
+	if aliasTarget, ok := r.aliases[suggestion.Value]; ok {
+		canonical = aliasTarget
 	}
-	return suggestion.Value
+	// Commands that take arguments need a trailing space after the name
+	if cmd, ok := r.commands[canonical]; ok && strings.Contains(cmd.Usage(), "<") {
+		return canonical + " "
+	}
+	return canonical
 }
 
 func (r *Registry) completeCommandSuggestions(input string) []Suggestion {
 	prefix := strings.TrimPrefix(input, "/")
 	suggestions := make([]Suggestion, 0)
+	// Collect main commands
 	for _, cmd := range r.commands {
 		name := strings.TrimPrefix(cmd.Name(), "/")
 		if prefix == "" || strings.HasPrefix(name, prefix) {
@@ -142,7 +147,7 @@ func (r *Registry) completeCommandSuggestions(input string) []Suggestion {
 			})
 		}
 	}
-	// Also match aliases
+	// Collect aliases
 	for alias, canonical := range r.aliases {
 		aliasPrefix := strings.TrimPrefix(alias, "/")
 		if prefix == "" || strings.HasPrefix(aliasPrefix, prefix) {
@@ -155,6 +160,7 @@ func (r *Registry) completeCommandSuggestions(input string) []Suggestion {
 			}
 		}
 	}
+	// Sort alphabetically
 	sort.Slice(suggestions, func(i, j int) bool {
 		return suggestions[i].Value < suggestions[j].Value
 	})

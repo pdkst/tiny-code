@@ -203,12 +203,12 @@ func defaultKeys() map[string]ProviderCredentials {
 
 func defaultModels() map[string][]string {
 	return map[string][]string{
-		"anthropic": {"claude-opus-4-7", "claude-sonnet-4-7", "claude-haiku-4-5"},
-		"openai":    {"gpt-5.5-codex", "gpt-5.3-codex", "gpt-5.3-codex-spark"},
-		"glm":       {"glm-5.1", "glm-5", "glm-4.7"},
-		"deepseek":  {"deepseek-v4-pro", "deepseek-v4-flash", "deepseek-r1-0528"},
-		"minimax":   {"MiniMax-M2.7", "minimax/minimax-m2.5", "MiniMax-Text-01"},
-		"kimi":      {"kimi-k2.6", "kimi-k2.5", "moonshot-v1-128k"},
+		"anthropic": {"claude-sonnet-5", "claude-opus-4-8", "claude-haiku-4-5"},
+		"openai":    {"gpt-5.6", "gpt-5.6-luna", "gpt-5.5"},
+		"glm":       {"glm-5.3", "glm-5.3-flash"},
+		"deepseek":  {"deepseek-v4-pro", "deepseek-v4-flash"},
+		"minimax":   {"MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.5"},
+		"kimi":      {"kimi-k3", "kimi-k2.6", "kimi-k2.5"},
 	}
 }
 

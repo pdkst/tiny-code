@@ -11,6 +11,53 @@ const (
 	ActionShowProviders
 )
 
+// EffectContext provides methods for commands to interact with TUI.
+// TUI implements this interface and passes it to command effects.
+type EffectContext interface {
+	Mode() string
+	SetMode(mode string)
+	Model() string
+	Workspace() string
+
+	// Session operations
+	NewSession(mode, model, workspace string) error
+	ClearSession() error
+	RenameSession(name string) error
+	ListSessions() ([]SessionInfo, error)
+	SwitchSession(id string) error
+
+	// UI operations
+	OpenOverlay(name string)
+	CloseOverlay()
+	SetInput(value string)
+	AppendLine(line LineInfo)
+	RefreshView()
+	UpdateStatus()
+	CloseSlashCompletion()
+}
+
+// SessionInfo is a lightweight session descriptor for commands.
+type SessionInfo struct {
+	ID        string
+	Name      string
+	Mode      string
+	Model     string
+	UpdatedAt string
+}
+
+// LineInfo describes a line to append to the session.
+type LineInfo struct {
+	Type       string
+	Content    string
+	ToolName   string
+	ToolInput  string
+	ToolOutput string
+	Failed     bool
+}
+
+// Effect is a side-effect function that commands return to interact with TUI.
+type Effect func(ctx EffectContext) Result
+
 // Result is returned by a Command handler.
 type Result struct {
 	Handled bool
@@ -18,6 +65,7 @@ type Result struct {
 	Exit    bool
 	Action  Action
 	Data    string // extra context (e.g. new mode name, new session name)
+	Effect  Effect // optional: command returns this to perform TUI side-effects
 }
 
 // Suggestion represents a completion suggestion.
@@ -39,6 +87,7 @@ type Command interface {
 	Name() string
 	Usage() string
 	Description() string
+	Aliases() []string // additional names that map to this command
 	Handle(input string) Result
 	Complete(input string) []Suggestion
 	ApplySuggestion(input string, suggestion Suggestion) string

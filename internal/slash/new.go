@@ -6,9 +6,21 @@ type NewCommand struct{}
 func (c *NewCommand) Name() string        { return "/new" }
 func (c *NewCommand) Usage() string       { return "/new" }
 func (c *NewCommand) Description() string { return "create new session" }
+func (c *NewCommand) Aliases() []string   { return nil }
 
 func (c *NewCommand) Handle(input string) Result {
-	return Result{Handled: true, Output: "new session created"}
+	return Result{
+		Handled: true,
+		Output:  "new session created",
+		Effect: func(ctx EffectContext) Result {
+			if err := ctx.NewSession(ctx.Mode(), ctx.Model(), ctx.Workspace()); err != nil {
+				return Result{Output: "error: " + err.Error()}
+			}
+			ctx.CloseSlashCompletion()
+			ctx.SetInput("")
+			return Result{}
+		},
+	}
 }
 
 func (c *NewCommand) Complete(input string) []Suggestion {

@@ -6,6 +6,7 @@ type ToolsCommand struct{}
 func (c *ToolsCommand) Name() string        { return "/tools" }
 func (c *ToolsCommand) Usage() string       { return "/tools" }
 func (c *ToolsCommand) Description() string { return "list local tools" }
+func (c *ToolsCommand) Aliases() []string   { return nil }
 
 func (c *ToolsCommand) Handle(input string) Result {
 	return Result{Handled: true, Output: "tools: read_file list_files glob_files search_text write_file edit_file run_shell subAgent"}

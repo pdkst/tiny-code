@@ -173,6 +173,115 @@ func buildStatus(model, workspace, mode string) string {
 	return fmt.Sprintf("model=%s mode=%s | %s", model, mode, workspace)
 }
 
+// --- slash.EffectContext implementation ---
+
+func (m *Model) Mode() string         { return m.state.Mode }
+func (m *Model) Model() string        { return m.state.Model }
+func (m *Model) Workspace() string    { return m.state.Workspace }
+
+func (m *Model) SetMode(mode string) {
+	parsed := safety.ParseMode(mode)
+	m.state.Mode = string(parsed)
+	if setter, ok := m.applier.(ModeSetter); ok {
+		setter.SetMode(string(parsed))
+	}
+	_ = m.manager.UpdateMode(string(parsed))
+}
+
+func (m *Model) NewSession(mode, model, workspace string) error {
+	_, err := m.manager.NewSession(mode, model, workspace)
+	if err != nil {
+		return err
+	}
+	m.state.Mode = m.manager.Current().Mode
+	m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+	m.updateViewport()
+	return nil
+}
+
+func (m *Model) ClearSession() error {
+	_ = m.manager.ClearCurrent()
+	m.state.Messages = nil
+	m.updateViewport()
+	return nil
+}
+
+func (m *Model) RenameSession(name string) error {
+	return m.manager.RenameCurrent(name)
+}
+
+func (m *Model) ListSessions() ([]slash.SessionInfo, error) {
+	sessions, err := m.manager.ListSessions()
+	if err != nil {
+		return nil, err
+	}
+	result := make([]slash.SessionInfo, len(sessions))
+	for i, s := range sessions {
+		result[i] = slash.SessionInfo{
+			ID:        s.ID,
+			Name:      s.Name,
+			Mode:      s.Mode,
+			Model:     s.Model,
+			UpdatedAt: s.UpdatedAt.Format("2006-01-02 15:04"),
+		}
+	}
+	return result, nil
+}
+
+func (m *Model) SwitchSession(id string) error {
+	_, err := m.manager.SwitchSession(id)
+	if err != nil {
+		return err
+	}
+	m.state.Messages = session.LinesToMessages(m.manager.CurrentLines())
+	m.state.Mode = m.manager.Current().Mode
+	m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+	m.updateViewport()
+	return nil
+}
+
+func (m *Model) OpenOverlay(name string) {
+	switch name {
+	case "session":
+		m.openOverlay(overlaySession)
+		m.sessionIndex = 0
+	case "mode":
+		m.openOverlay(overlayMode)
+		m.modeIndex = 0
+	case "model":
+		m.openOverlay(overlayModel)
+		m.modelIndex = 0
+	case "provider":
+		m.openOverlay(overlayProvider)
+		m.configStep = 1
+		m.configProvider = ""
+		m.providerIndex = 0
+		m.input.Placeholder = ""
+	}
+}
+
+func (m *Model) CloseOverlay()       { m.closeOverlay() }
+func (m *Model) CloseSlashCompletion() { m.closeSlashCompletion() }
+
+func (m *Model) SetInput(value string) {
+	m.input.SetValue(value)
+}
+
+func (m *Model) AppendLine(line slash.LineInfo) {
+	_ = m.manager.AppendLine(session.Line{
+		Type:       line.Type,
+		Content:    line.Content,
+		ToolName:   line.ToolName,
+		ToolInput:  line.ToolInput,
+		ToolOutput: line.ToolOutput,
+		Failed:     line.Failed,
+	})
+	m.updateViewport()
+}
+
+func (m *Model) RefreshView()  { m.updateViewport() }
+func (m *Model) UpdateStatus() { m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) }
+
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(
 		textinput.Blink,
@@ -543,17 +652,19 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 // --- slash command result dispatch ---
 
 func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, tea.Cmd) {
-	// Inline mode update from /mode <name>
-	if result.Data != "" && strings.HasPrefix(value, "/mode ") {
-		m.updateMode(result.Data)
+	// Execute effect if command returned one
+	if result.Effect != nil {
+		effectResult := result.Effect(&m)
+		// Merge outputs
+		if effectResult.Output != "" {
+			result.Output = effectResult.Output
+		}
+		if effectResult.Exit {
+			result.Exit = true
+		}
 	}
 
-	// Inline rename from /rename <name>
-	if result.Data != "" && strings.HasPrefix(value, "/rename ") {
-		_ = m.manager.RenameCurrent(result.Data)
-	}
-
-	// Action dispatch — opens overlay or handles inline
+	// Action dispatch for overlay commands
 	switch result.Action {
 	case slash.ActionShowSessions:
 		m.openOverlay(overlaySession)
@@ -573,31 +684,6 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 		m.configProvider = ""
 		m.providerIndex = 0
 		m.input.Placeholder = ""
-		return m, nil
-	}
-
-	// /new command
-	if value == "/new" {
-		sess, err := m.manager.NewSession(m.state.Mode, m.state.Model, m.state.Workspace)
-		if err != nil {
-			m.appendLine(session.Line{Type: "error", Content: err.Error()})
-		} else {
-			m.state.Mode = sess.Mode
-			m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
-			m.updateViewport()
-		}
-		m.closeSlashCompletion()
-		m.input.SetValue("")
-		return m, nil
-	}
-
-	// /clear command
-	if value == "/clear" {
-		_ = m.manager.ClearCurrent()
-		m.state.Messages = nil
-		m.updateViewport()
-		m.closeSlashCompletion()
-		m.input.SetValue("")
 		return m, nil
 	}
 

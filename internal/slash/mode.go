@@ -20,16 +20,26 @@ type ModeCommand struct{}
 func (c *ModeCommand) Name() string        { return "/mode" }
 func (c *ModeCommand) Usage() string       { return "/mode <read|write|plan|bypass>" }
 func (c *ModeCommand) Description() string { return "show or switch permission mode" }
+func (c *ModeCommand) Aliases() []string   { return nil }
 
 func (c *ModeCommand) Handle(input string) Result {
 	trimmed := strings.TrimSpace(input)
-	if trimmed == "/mode" {
+	if trimmed == "/mode" || trimmed == "" {
 		return Result{Handled: true, Action: ActionShowModes}
 	}
 	if strings.HasPrefix(trimmed, "/mode ") {
 		newMode := strings.TrimSpace(strings.TrimPrefix(trimmed, "/mode "))
 		parsed := safety.ParseMode(newMode)
-		return Result{Handled: true, Output: fmt.Sprintf("mode: %s", parsed), Data: string(parsed)}
+		return Result{
+			Handled: true,
+			Output:  fmt.Sprintf("mode: %s", parsed),
+			Data:    string(parsed),
+			Effect: func(ctx EffectContext) Result {
+				ctx.SetMode(string(parsed))
+				ctx.UpdateStatus()
+				return Result{}
+			},
+		}
 	}
 	return Result{Handled: true, Action: ActionShowModes}
 }
