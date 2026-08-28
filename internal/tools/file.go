@@ -117,37 +117,17 @@ func (t *FileTool) SearchText(ctx context.Context, root string, needle string, g
 			return nil
 		}
 		lines := strings.Split(string(data), "\n")
-		const contextLines = 3
-		var fileMatches []string
-		for i, line := range lines {
-			matched := false
+		found := false
+		for _, line := range lines {
 			if useRegex && regexPat != nil {
-				matched = regexPat.MatchString(line)
+				found = regexPat.MatchString(line)
 			} else {
-				matched = strings.Contains(line, needle)
+				found = strings.Contains(line, needle)
 			}
-			if matched {
-				start := i - contextLines
-				if start < 0 {
-					start = 0
-				}
-				end := i + contextLines + 1
-				if end > len(lines) {
-					end = len(lines)
-				}
-				for j := start; j < end; j++ {
-					prefix := "  "
-					if j == i {
-						prefix = "→ "
-					}
-					fileMatches = append(fileMatches, fmt.Sprintf("%s%d: %s", prefix, j+1, lines[j]))
-				}
-				fileMatches = append(fileMatches, "")
+			if found {
+				results = append(results, path)
+				break
 			}
-		}
-		if len(fileMatches) > 0 {
-			results = append(results, path)
-			results = append(results, fileMatches...)
 		}
 		return nil
 	})

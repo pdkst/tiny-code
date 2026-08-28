@@ -12,6 +12,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
 
 	"tiny-code/internal/agent"
@@ -108,6 +109,8 @@ type Model struct {
 	events         chan tea.Msg
 	pending        *tools.PendingWrite
 	overlay        overlay
+	mdRenderer     *glamour.TermRenderer
+	mdWidth        int
 	// Session selection
 	sessionList  []session.Session
 	sessionIndex int
@@ -139,6 +142,7 @@ type doneMsg struct{}
 type toolMsg struct{ call agent.ToolCall }
 type sessionsLoadedMsg struct{ sessions []session.Session }
 type thinkingTickMsg time.Time
+type renderTickMsg time.Time
 
 func NewModel(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config) Model {
 	input := textinput.New()
@@ -186,6 +190,12 @@ func (m Model) loadSessionsCmd() tea.Cmd {
 func (m Model) startThinkingTick() tea.Cmd {
 	return tea.Tick(500 * time.Millisecond, func(t time.Time) tea.Msg {
 		return thinkingTickMsg(t)
+	})
+}
+
+func (m Model) startRenderTick() tea.Cmd {
+	return tea.Tick(150 * time.Millisecond, func(t time.Time) tea.Msg {
+		return renderTickMsg(t)
 	})
 }
 
@@ -243,9 +253,10 @@ func (m *Model) renderLines() string {
 			userStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2)
 			result = append(result, whiteDot+" "+userStyle.Render(line.Content))
 		case "assistant":
+			rendered := m.renderMarkdownCached(line.Content)
 			contentWidth := max(20, m.viewport.Width-4)
-			assistantStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2).Width(contentWidth)
-			result = append(result, whiteDot+" "+assistantStyle.Render(line.Content))
+			assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
+			result = append(result, whiteDot+" "+assistantStyle.Render(rendered))
 		case "tool":
 			dot := greenDot
 			if line.Failed {
@@ -290,11 +301,12 @@ func (m *Model) renderLines() string {
 			result = append(result, line.Content)
 		}
 	}
-	// Show streaming response as a temporary line
+	// Show streaming response with markdown rendering (debounced via renderTickMsg)
 	if m.currentResponse != "" {
+		rendered := m.renderMarkdownCached(m.currentResponse)
 		contentWidth := max(20, m.viewport.Width-4)
-		assistantStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2).Width(contentWidth)
-		result = append(result, whiteDot+" "+assistantStyle.Render(m.currentResponse))
+		assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
+		result = append(result, whiteDot+" "+assistantStyle.Render(rendered))
 	} else if m.busy {
 		dots := strings.Repeat(".", m.thinkingPhase+1)
 		result = append(result, grayDot+" "+styleDim.PaddingLeft(2).Render("thinking"+dots))
@@ -335,6 +347,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.updateViewport()
 			return m, m.startThinkingTick()
 		}
+		// Content arriving — thinkingTick no longer needed, renderTick handles updates
+		return m, nil
+	case renderTickMsg:
+		if m.busy && m.currentResponse != "" {
+			m.updateViewport()
+			return m, m.startRenderTick()
+		}
 		return m, nil
 	case sessionsLoadedMsg:
 		m.sessionList = msg.sessions
@@ -345,6 +364,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.input.Width = max(20, msg.Width-4)
 		viewportHeight := max(5, msg.Height-statusBarHeight-inputBoxHeight)
 		m.viewport = viewport.New(msg.Width-4, viewportHeight)
+		m.mdRenderer = nil // invalidate cached renderer for new width
 		m.updateViewport()
 		return m, nil
 	case tea.KeyMsg:
@@ -359,7 +379,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleNormalKeys(msg)
 	case outputMsg:
 		m.currentResponse += string(msg)
-		m.updateViewport()
+		// Don't update viewport on every chunk — renderTick handles periodic markdown updates
 		return m, nil
 	case toolMsg:
 		// Finalize any pending streaming text before appending the tool line,
@@ -633,7 +653,7 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 		}
 		m.events <- doneMsg{}
 	}(value)
-	return m, m.startThinkingTick()
+	return m, tea.Batch(m.startThinkingTick(), m.startRenderTick())
 }
 
 // --- overlay key handlers ---
@@ -789,7 +809,7 @@ func (m Model) startAgentContinue() (tea.Model, tea.Cmd) {
 		}
 		m.events <- doneMsg{}
 	}()
-	return m, m.startThinkingTick()
+	return m, tea.Batch(m.startThinkingTick(), m.startRenderTick())
 }
 
 func (m Model) handleModeKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1197,6 +1217,51 @@ func min(a int, b int) int {
 // renderDiffLine renders a diff line with colored backgrounds:
 // lines starting with "-" get dark red background, "+" get dark green background,
 // other lines use the base style.
+// renderMarkdownCached renders markdown content using a cached glamour renderer,
+// recreating it only when the width changes. Falls back to plain text on error.
+func (m *Model) renderMarkdownCached(content string) string {
+	if content == "" {
+		return ""
+	}
+	width := max(20, m.viewport.Width-4)
+	if m.mdRenderer == nil || m.mdWidth != width {
+		renderer, err := glamour.NewTermRenderer(
+			glamour.WithAutoStyle(),
+			glamour.WithWordWrap(width),
+		)
+		if err != nil {
+			return content
+		}
+		m.mdRenderer = renderer
+		m.mdWidth = width
+	}
+	rendered, err := m.mdRenderer.Render(content)
+	if err != nil {
+		return content
+	}
+	return strings.TrimSpace(rendered)
+}
+
+// renderMarkdown is a standalone fallback that creates a renderer per call.
+// Prefer renderMarkdownCached for repeated use (e.g., during streaming).
+func renderMarkdown(content string, width int) string {
+	if content == "" {
+		return ""
+	}
+	renderer, err := glamour.NewTermRenderer(
+		glamour.WithAutoStyle(),
+		glamour.WithWordWrap(width),
+	)
+	if err != nil {
+		return content
+	}
+	rendered, err := renderer.Render(content)
+	if err != nil {
+		return content
+	}
+	return strings.TrimSpace(rendered)
+}
+
 func renderDiffLine(line string, baseStyle lipgloss.Style) string {
 	if strings.HasPrefix(line, "-") {
 		return lipgloss.NewStyle().
