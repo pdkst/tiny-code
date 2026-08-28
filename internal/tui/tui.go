@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/glamour"
+	"github.com/charmbracelet/glamour/styles"
 	"github.com/charmbracelet/lipgloss"
 
 	"tiny-code/internal/agent"
@@ -651,30 +652,24 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // --- Enter key handling ---
 
 func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
-	// Tool expansion when input is empty
+	// Tool/thinking expansion when input is empty
 	if !m.busy && m.pending == nil && strings.TrimSpace(m.input.Value()) == "" {
 		lines := m.manager.CurrentLines()
-		if len(lines) > 0 {
-			lastToolIdx := -1
+		if len(lines) > 0 && m.viewport.AtBottom() {
+			// Try thinking expansion first (more specific)
 			for i := len(lines) - 1; i >= 0; i-- {
-				if lines[i].Type == "tool" {
-					lastToolIdx = i
-					break
+				if lines[i].Type == "assistant" && lines[i].Thinking != "" {
+					m.expandedThinking[i] = !m.expandedThinking[i]
+					m.updateViewport()
+					return m, nil
 				}
 			}
-			if lastToolIdx >= 0 && m.viewport.AtBottom() {
-				m.expandedTools[lastToolIdx] = !m.expandedTools[lastToolIdx]
-				m.updateViewport()
-				return m, nil
-			}
-			// Toggle thinking expansion
-			if m.viewport.AtBottom() && len(lines) > 0 {
-				for i := len(lines) - 1; i >= 0; i-- {
-					if lines[i].Type == "assistant" && lines[i].Thinking != "" {
-						m.expandedThinking[i] = !m.expandedThinking[i]
-						m.updateViewport()
-						return m, nil
-					}
+			// Then try tool expansion
+			for i := len(lines) - 1; i >= 0; i-- {
+				if lines[i].Type == "tool" {
+					m.expandedTools[i] = !m.expandedTools[i]
+					m.updateViewport()
+					return m, nil
 				}
 			}
 		}
@@ -1366,7 +1361,7 @@ func (m *Model) renderMarkdownCached(content string) string {
 	width := max(20, m.viewport.Width-4)
 	if m.mdRenderer == nil || m.mdWidth != width {
 		renderer, err := glamour.NewTermRenderer(
-			glamour.WithAutoStyle(),
+			glamour.WithStyles(styles.DarkStyleConfig),
 			glamour.WithWordWrap(width),
 		)
 		if err != nil {
@@ -1389,7 +1384,7 @@ func renderMarkdown(content string, width int) string {
 		return ""
 	}
 	renderer, err := glamour.NewTermRenderer(
-		glamour.WithAutoStyle(),
+		glamour.WithStyles(styles.DarkStyleConfig),
 		glamour.WithWordWrap(width),
 	)
 	if err != nil {
