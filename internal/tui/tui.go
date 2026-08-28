@@ -508,7 +508,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		})
 		m.expandedTools[len(m.manager.CurrentLines())-1] = false
 		if msg.call.Pending != nil {
-			if msg.call.Pending.IsNew {
+			if msg.call.Pending.IsNew || m.state.Mode == "bypass" {
 				if err := m.applier.ApplyWrite(msg.call.Pending.Path, msg.call.Pending.Content); err != nil {
 					m.appendLine(session.Line{Type: "error", Content: err.Error()})
 				} else {
@@ -1553,7 +1553,7 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 				ToolOutput: call.Output,
 			})
 			if call.Pending != nil {
-				if call.Pending.IsNew {
+				if call.Pending.IsNew || state.Mode == "bypass" {
 					if err := applier.ApplyWrite(call.Pending.Path, call.Pending.Content); err != nil {
 						fmt.Fprintf(output, "create error: %v\n", err)
 					} else {
@@ -1593,7 +1593,7 @@ func runLineModeContinue(ctx context.Context, runner Runner, state *session.Stat
 			ToolOutput: call.Output,
 		})
 		if call.Pending != nil {
-			if call.Pending.IsNew {
+			if call.Pending.IsNew || state.Mode == "bypass" {
 				if err := applier.ApplyWrite(call.Pending.Path, call.Pending.Content); err != nil {
 					fmt.Fprintf(output, "create error: %v\n", err)
 				} else {
