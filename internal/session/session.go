@@ -15,6 +15,7 @@ import (
 type Line struct {
 	Type       string    `json:"type"`        // "user", "assistant", "tool", "slash", "system", "clear"
 	Content    string    `json:"content"`     // main content
+	Thinking   string    `json:"thinking"`    // thinking content (hidden by default)
 	ToolName   string    `json:"tool_name"`   // only for tool type
 	ToolInput  string    `json:"tool_input"`  // tool call input parameters (JSON or text)
 	ToolOutput string    `json:"tool_output"` // tool execution output
@@ -424,6 +425,7 @@ type State struct {
 type Message struct {
 	Role       string
 	Content    string              // text content
+	Thinking   string              // thinking content
 	ToolCalls  []ToolCallRecord    // assistant message with tool calls
 	ToolResult *ToolResultRecord   // tool_result message
 	CreatedAt  time.Time
@@ -453,8 +455,18 @@ func (s *State) Append(role, content string) {
 	s.UpdatedAt = time.Now()
 }
 
+func (s *State) AppendWithThinking(role, content, thinking string) {
+	s.Messages = append(s.Messages, Message{Role: role, Content: content, Thinking: thinking, CreatedAt: time.Now()})
+	s.UpdatedAt = time.Now()
+}
+
 func (s *State) AppendToolCalls(content string, toolCalls []ToolCallRecord) {
 	s.Messages = append(s.Messages, Message{Role: "assistant", Content: content, ToolCalls: toolCalls, CreatedAt: time.Now()})
+	s.UpdatedAt = time.Now()
+}
+
+func (s *State) AppendToolCallsWithThinking(content, thinking string, toolCalls []ToolCallRecord) {
+	s.Messages = append(s.Messages, Message{Role: "assistant", Content: content, Thinking: thinking, ToolCalls: toolCalls, CreatedAt: time.Now()})
 	s.UpdatedAt = time.Now()
 }
 
@@ -492,6 +504,7 @@ func LinesToMessages(lines []Line) []Message {
 			i++
 		case "assistant":
 			content := line.Content
+			thinking := line.Thinking
 			var toolCalls []ToolCallRecord
 			var toolResults []Message
 			// Look ahead for consecutive tool lines — they belong to this assistant response
@@ -508,7 +521,7 @@ func LinesToMessages(lines []Line) []Message {
 				})
 				j++
 			}
-			messages = append(messages, Message{Role: "assistant", Content: content, ToolCalls: toolCalls, CreatedAt: line.Timestamp})
+			messages = append(messages, Message{Role: "assistant", Content: content, Thinking: thinking, ToolCalls: toolCalls, CreatedAt: line.Timestamp})
 			messages = append(messages, toolResults...)
 			i = j
 		case "tool":

@@ -132,11 +132,15 @@ type Model struct {
 	expandedTools   map[int]bool
 	currentResponse string
 	thinkingPhase  int
+	// Thinking display
+	expandedThinking map[int]bool
+	thinkingContent  string
 	// Pending write overlay
 	pendingIndex int
 }
 
 type outputMsg string
+type thinkingMsg string
 type errMsg struct{ err error }
 type doneMsg struct{}
 type toolMsg struct{ call agent.ToolCall }
@@ -366,6 +370,19 @@ func (m *Model) renderLines() string {
 			contentWidth := max(20, m.viewport.Width-4)
 			assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
 			result = append(result, whiteDot+" "+assistantStyle.Render(rendered))
+			// Show thinking content if present
+			if line.Thinking != "" {
+				thinkingToggle := "▸ thinking"
+				if m.expandedThinking[i] {
+					thinkingToggle = "▾ thinking"
+				}
+				thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2)
+				result = append(result, grayDot+" "+thinkingStyle.Render(thinkingToggle))
+				if m.expandedThinking[i] {
+					thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4).Width(contentWidth)
+					result = append(result, thinkingStyleExpanded.Render(line.Thinking))
+				}
+			}
 		case "tool":
 			dot := greenDot
 			if line.Failed {
@@ -416,6 +433,19 @@ func (m *Model) renderLines() string {
 		contentWidth := max(20, m.viewport.Width-4)
 		assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
 		result = append(result, whiteDot+" "+assistantStyle.Render(rendered))
+		// Show thinking content during streaming
+		if m.thinkingContent != "" {
+			thinkingToggle := "▸ thinking"
+			if m.expandedThinking[-1] {
+				thinkingToggle = "▾ thinking"
+			}
+			thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2)
+			result = append(result, grayDot+" "+thinkingStyle.Render(thinkingToggle))
+			if m.expandedThinking[-1] {
+				thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4).Width(contentWidth)
+				result = append(result, thinkingStyleExpanded.Render(m.thinkingContent))
+			}
+		}
 	} else if m.busy {
 		dots := strings.Repeat(".", m.thinkingPhase+1)
 		result = append(result, grayDot+" "+styleDim.PaddingLeft(2).Render("thinking"+dots))
@@ -458,6 +488,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// Content arriving — thinkingTick no longer needed, renderTick handles updates
 		return m, nil
+	case thinkingMsg:
+		m.thinkingContent += string(msg)
+		return m, nil
 	case renderTickMsg:
 		if m.busy && m.currentResponse != "" {
 			m.updateViewport()
@@ -487,7 +520,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m.handleNormalKeys(msg)
 	case outputMsg:
-		m.currentResponse += string(msg)
+		content := string(msg)
+		if strings.HasPrefix(content, "\x00thinking:") {
+			m.thinkingContent += strings.TrimPrefix(content, "\x00thinking:")
+		} else {
+			m.currentResponse += content
+		}
 		// Don't update viewport on every chunk — renderTick handles periodic markdown updates
 		return m, nil
 	case toolMsg:
@@ -496,7 +534,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.currentResponse != "" {
 			content := m.currentResponse
 			m.currentResponse = ""
-			m.appendLine(session.Line{Type: "assistant", Content: content})
+			thinking := m.thinkingContent
+			m.thinkingContent = ""
+			m.appendLine(session.Line{Type: "assistant", Content: content, Thinking: thinking})
 		}
 		m.appendLine(session.Line{
 			Type:       "tool",
@@ -535,7 +575,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.currentResponse != "" {
 			content := m.currentResponse
 			m.currentResponse = ""
-			m.appendLine(session.Line{Type: "assistant", Content: content})
+			thinking := m.thinkingContent
+			m.thinkingContent = ""
+			m.appendLine(session.Line{Type: "assistant", Content: content, Thinking: thinking})
 		}
 		m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
 		return m, nil
@@ -624,6 +666,16 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 				m.expandedTools[lastToolIdx] = !m.expandedTools[lastToolIdx]
 				m.updateViewport()
 				return m, nil
+			}
+			// Toggle thinking expansion
+			if m.viewport.AtBottom() && len(lines) > 0 {
+				for i := len(lines) - 1; i >= 0; i-- {
+					if lines[i].Type == "assistant" && lines[i].Thinking != "" {
+						m.expandedThinking[i] = !m.expandedThinking[i]
+						m.updateViewport()
+						return m, nil
+					}
+				}
 			}
 		}
 	}
@@ -714,6 +766,7 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 		_ = m.manager.PersistCurrent()
 	}
 	m.currentResponse = ""
+	m.thinkingContent = ""
 	m.closeSlashCompletion()
 	m.input.SetValue("")
 	if m.cfg.APIKey() == "" {
@@ -877,6 +930,7 @@ func (m Model) handlePendingCancel() {
 func (m Model) startAgentContinue() (tea.Model, tea.Cmd) {
 	m.busy = true
 	m.currentResponse = ""
+	m.thinkingContent = ""
 	m.interrupted = false
 	m.state.Interrupted = false
 	m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) + " running"

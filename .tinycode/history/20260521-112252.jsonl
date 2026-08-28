@@ -1,0 +1,30 @@
+{"type":"session_meta","content":"第一个","tool_name":"write","tool_output":"claude-sonnet-4-5","duration":"","failed":false,"timestamp":"2026-05-21T11:22:52.261592+08:00"}
+{"type":"slash","content":"/mod","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:23:03.405876+08:00"}
+{"type":"slash","content":"unknown command: /mod","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:23:03.40628+08:00"}
+{"type":"slash","content":"/mode","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:23:10.336169+08:00"}
+{"type":"slash","content":"mode: plan","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:23:10.336765+08:00"}
+{"type":"slash","content":"/mo","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:28:11.664526+08:00"}
+{"type":"slash","content":"unknown command: /mo","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:28:11.664937+08:00"}
+{"type":"slash","content":"/mod","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:28:19.675968+08:00"}
+{"type":"slash","content":"unknown command: /mod","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:28:19.676492+08:00"}
+{"type":"user","content":"hello","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:32:02.1107+08:00"}
+{"type":"error","content":"anthropic status 401: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"x-api-key header is required\"},\"request_id\":\"req_011CbF1UBFwU7kNeZSwMfFUR\"}","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:32:02.577136+08:00"}
+{"type":"slash","content":"/exit","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:40:44.658443+08:00"}
+{"type":"slash","content":"bye","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:40:44.659435+08:00"}
+{"type":"user","content":"hello","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:57:01.368462+08:00"}
+{"type":"error","content":"api_key not configured - set it in ~/.tinycode/keys.json or env TINY_CODE_API_KEY","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:57:01.369242+08:00"}
+{"type":"slash","content":"/mod","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:57:23.147914+08:00"}
+{"type":"slash","content":"unknown command: /mod","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:57:23.148611+08:00"}
+{"type":"error","content":"api_key not configured - set it in ~/.tinycode/keys.json or env TINY_CODE_API_KEY","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T11:57:23.149097+08:00"}
+{"type":"user","content":"hi","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:09:30.381508+08:00"}
+{"type":"error","content":"api_key not configured - set it in ~/.tinycode/keys.json or env TINY_CODE_API_KEY","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:09:30.382327+08:00"}
+{"type":"slash","content":"/exit","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:14:18.628195+08:00"}
+{"type":"slash","content":"bye","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:14:18.62886+08:00"}
+{"type":"slash","content":"/exit","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:18:47.973792+08:00"}
+{"type":"slash","content":"bye","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:18:47.974427+08:00"}
+{"type":"slash","content":"/rename 第一个","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:37:58.580018+08:00"}
+{"type":"slash","content":"renamed to: 第一个","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:37:58.580804+08:00"}
+{"type":"slash","content":"/exit","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:58:53.476086+08:00"}
+{"type":"slash","content":"bye","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:58:53.477349+08:00"}
+{"type":"slash","content":"/exit","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T14:16:47.595985+08:00"}
+{"type":"slash","content":"bye","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T14:16:47.597153+08:00"}

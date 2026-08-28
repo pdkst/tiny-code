@@ -81,6 +81,7 @@ func (c *AnthropicClient) Stream(ctx context.Context, req Request, handler func(
 	// Stateful accumulation for tool_use blocks
 	toolUseAccum := map[int]*ToolCallEvent{} // index → accumulated call
 	var textContent strings.Builder
+	var thinkingContent strings.Builder
 	var stopReason string
 
 	parseErr := parseSSE(resp.Body, func(data string) error {
@@ -96,11 +97,20 @@ func (c *AnthropicClient) Stream(ctx context.Context, req Request, handler func(
 					Name: event.ContentBlock.Name,
 				}
 			}
+			if event.ContentBlock != nil && event.ContentBlock.Type == "thinking" {
+				// Thinking block started
+			}
 		case "content_block_delta":
 			if event.Delta != nil {
 				if event.Delta.Type == "text_delta" && event.Delta.Text != "" {
 					textContent.WriteString(event.Delta.Text)
 					if err := handler(Event{Text: event.Delta.Text}); err != nil {
+						return err
+					}
+				}
+				if event.Delta.Type == "thinking_delta" && event.Delta.Text != "" {
+					thinkingContent.WriteString(event.Delta.Text)
+					if err := handler(Event{Thinking: event.Delta.Text}); err != nil {
 						return err
 					}
 				}
@@ -136,8 +146,9 @@ func (c *AnthropicClient) Stream(ctx context.Context, req Request, handler func(
 	}
 
 	sr := &StreamResponse{
-		TextContent: textContent.String(),
-		StopReason:  stopReason,
+		TextContent:     textContent.String(),
+		ThinkingContent: thinkingContent.String(),
+		StopReason:      stopReason,
 	}
 	for i := 0; i < len(toolUseAccum); i++ {
 		if tc, ok := toolUseAccum[i]; ok {

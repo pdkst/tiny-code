@@ -29,6 +29,7 @@ type openAIChunk struct {
 	Choices []struct {
 		Delta struct {
 			Content   string             `json:"content"`
+			ReasoningContent string       `json:"reasoning_content"`
 			ToolCalls []openAIToolCallDelta `json:"tool_calls,omitempty"`
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
@@ -84,6 +85,7 @@ func (c *OpenAIClient) Stream(ctx context.Context, req Request, handler func(Eve
 	// Stateful accumulation for tool_calls
 	toolCallAccum := map[int]*ToolCallEvent{} // index → accumulated call
 	var textContent strings.Builder
+	var thinkingContent strings.Builder
 	var stopReason string
 
 	parseErr := parseSSE(resp.Body, func(data string) error {
@@ -95,6 +97,13 @@ func (c *OpenAIClient) Stream(ctx context.Context, req Request, handler func(Eve
 			return nil
 		}
 		for _, choice := range chunk.Choices {
+			// Reasoning content delta (thinking)
+			if choice.Delta.ReasoningContent != "" {
+				thinkingContent.WriteString(choice.Delta.ReasoningContent)
+				if err := handler(Event{Thinking: choice.Delta.ReasoningContent}); err != nil {
+					return err
+				}
+			}
 			// Text delta
 			if choice.Delta.Content != "" {
 				textContent.WriteString(choice.Delta.Content)
@@ -130,8 +139,9 @@ func (c *OpenAIClient) Stream(ctx context.Context, req Request, handler func(Eve
 
 	// Build final response
 	sr := &StreamResponse{
-		TextContent: textContent.String(),
-		StopReason:  stopReason,
+		TextContent:     textContent.String(),
+		ThinkingContent: thinkingContent.String(),
+		StopReason:      stopReason,
 	}
 	// Convert accumulated tool calls
 	for i := 0; i < len(toolCallAccum); i++ {

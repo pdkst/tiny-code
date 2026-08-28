@@ -67,7 +67,8 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 	// Agentic loop (max 10 rounds)
 	const maxRounds = 10
 	for round := 0; round < maxRounds; round++ {
-		var builder strings.Builder
+		var textBuilder strings.Builder
+		var thinkingBuilder strings.Builder
 		request := llm.Request{
 			SystemPrompt: "You are tiny-code, a local coding assistant. You have tools available to read files, write files, edit files, list directories, search text, run shell commands, and delegate tasks to sub-agents. Use these tools when needed to complete the user's request.",
 			Model:        state.Model,
@@ -77,9 +78,15 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 			Tools:        toolDefs,
 		}
 		start := time.Now()
-		resp, err := a.deps.Client.Stream(ctx, request, func(event llm.Event) error {
+resp, err := a.deps.Client.Stream(ctx, request, func(event llm.Event) error {
+			if event.Thinking != "" {
+				thinkingBuilder.WriteString(event.Thinking)
+				if err := emit("\x00thinking:"+event.Thinking); err != nil {
+					return err
+				}
+			}
 			if event.Text != "" {
-				builder.WriteString(event.Text)
+				textBuilder.WriteString(event.Text)
 				if err := emit(event.Text); err != nil {
 					return err
 				}
@@ -93,24 +100,40 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 
 		// No tool calls — save text response and exit loop
 		if resp == nil || len(resp.ToolCalls) == 0 {
-			text := builder.String()
+			text := textBuilder.String()
 			if resp != nil && resp.TextContent != "" {
 				text = resp.TextContent
 			}
-			state.Append("assistant", text)
+			thinking := thinkingBuilder.String()
+			if resp != nil && resp.ThinkingContent != "" {
+				thinking = resp.ThinkingContent
+			}
+			if thinking != "" {
+				state.AppendWithThinking("assistant", text, thinking)
+			} else {
+				state.Append("assistant", text)
+			}
 			return nil
 		}
 
 		// Has tool calls — save assistant text + tool_use blocks
-		text := builder.String()
+		text := textBuilder.String()
 		if resp != nil && resp.TextContent != "" {
 			text = resp.TextContent
+		}
+		thinking := thinkingBuilder.String()
+		if resp != nil && resp.ThinkingContent != "" {
+			thinking = resp.ThinkingContent
 		}
 		toolCallRecords := make([]session.ToolCallRecord, 0, len(resp.ToolCalls))
 		for _, tc := range resp.ToolCalls {
 			toolCallRecords = append(toolCallRecords, session.ToolCallRecord{ID: tc.ID, Name: tc.Name, Input: tc.Input})
 		}
-		state.AppendToolCalls(text, toolCallRecords)
+		if thinking != "" {
+			state.AppendToolCallsWithThinking(text, thinking, toolCallRecords)
+		} else {
+			state.AppendToolCalls(text, toolCallRecords)
+		}
 
 		// Execute each tool call
 		pendingWrite := false

@@ -76,9 +76,10 @@ type Request struct {
 
 // StreamResponse captures the full response after streaming completes.
 type StreamResponse struct {
-	TextContent string
-	ToolCalls   []ToolCallEvent
-	StopReason  string // "end_turn", "tool_use", "stop", "tool_calls"
+	TextContent    string
+	ThinkingContent string
+	ToolCalls      []ToolCallEvent
+	StopReason     string // "end_turn", "tool_use", "stop", "tool_calls"
 }
 
 // ToolCallEvent represents a completed tool call from the model.
@@ -90,8 +91,9 @@ type ToolCallEvent struct {
 
 // Event is a streaming event.
 type Event struct {
-	Text string
-	Done bool
+	Text     string
+	Thinking string
+	Done     bool
 }
 
 // Client interface for LLM providers.
