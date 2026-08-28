@@ -4,5 +4,6 @@
 .tinycode/state/
 .tinycode/tmp-write-test.txt
 /tiny-code
+dist/
 configs/config.json
 configs/keys.json
