@@ -552,7 +552,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if err := m.applier.ApplyWrite(msg.call.Pending.Path, msg.call.Pending.Content); err != nil {
 					m.appendLine(session.Line{Type: "error", Content: err.Error()})
 				} else {
-					m.appendLine(session.Line{Type: "system", Content: "file created: " + msg.call.Pending.Path})
+					m.appendLine(session.Line{Type: "system", Content: "wrote " + msg.call.Pending.Path})
 				}
 			} else {
 				m.pending = msg.call.Pending
@@ -1611,7 +1611,7 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 					if err := applier.ApplyWrite(call.Pending.Path, call.Pending.Content); err != nil {
 						fmt.Fprintf(output, "create error: %v\n", err)
 					} else {
-						fmt.Fprintf(output, "file created: %s\n", call.Pending.Path)
+						fmt.Fprintf(output, "wrote: %s\n", call.Pending.Path)
 					}
 				} else {
 					lastPending = call.Pending
@@ -1651,7 +1651,7 @@ func runLineModeContinue(ctx context.Context, runner Runner, state *session.Stat
 				if err := applier.ApplyWrite(call.Pending.Path, call.Pending.Content); err != nil {
 					fmt.Fprintf(output, "create error: %v\n", err)
 				} else {
-					fmt.Fprintf(output, "file created: %s\n", call.Pending.Path)
+					fmt.Fprintf(output, "wrote: %s\n", call.Pending.Path)
 				}
 			} else {
 				lastPending = call.Pending
