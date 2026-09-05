@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -34,11 +35,12 @@ const (
 type overlay int
 
 const (
-	overlayNone     overlay = iota
+	overlayNone overlay = iota
 	overlaySession
 	overlayMode
 	overlayModel
 	overlayProvider
+	overlayAgent
 	overlayPending
 )
 
@@ -92,26 +94,26 @@ type ModeSetter interface {
 }
 
 type Model struct {
-	ctx            context.Context
-	runner         Runner
-	manager        SessionManager
-	store          SessionStore
-	applier        FileApplier
-	state          *session.State
-	cfg            *config.Config
-	input          textinput.Model
-	viewport       viewport.Model
-	status         string
-	width          int
-	height         int
-	cancel         context.CancelFunc
-	busy           bool
-	interrupted    bool
-	events         chan tea.Msg
-	pending        *tools.PendingWrite
-	overlay        overlay
-	mdRenderer     *glamour.TermRenderer
-	mdWidth        int
+	ctx         context.Context
+	runner      Runner
+	manager     SessionManager
+	store       SessionStore
+	applier     FileApplier
+	state       *session.State
+	cfg         *config.Config
+	input       textinput.Model
+	viewport    viewport.Model
+	status      string
+	width       int
+	height      int
+	cancel      context.CancelFunc
+	busy        bool
+	interrupted bool
+	events      chan tea.Msg
+	pending     *tools.PendingWrite
+	overlay     overlay
+	mdRenderer  *glamour.TermRenderer
+	mdWidth     int
 	// Session selection
 	sessionList  []session.Session
 	sessionIndex int
@@ -119,6 +121,8 @@ type Model struct {
 	modeIndex int
 	// Model selection
 	modelIndex int
+	// Agent persona selection
+	agentIndex int
 	// Provider config sub-state
 	configStep     int // 0=inactive, 1=selecting provider, 2=entering base URL, 3=entering API key
 	configProvider string
@@ -132,22 +136,41 @@ type Model struct {
 	// Tool expansion
 	expandedTools   map[int]bool
 	currentResponse string
-	thinkingPhase  int
+	thinkingPhase   int
 	// Thinking display
 	expandedThinking map[int]bool
 	thinkingContent  string
+	// Clickable toggle targets: viewport content line -> toggle kind
+	toggleTargets map[int]toggleLine
+	// Typewriter effect (byte offsets, always snapped to rune boundaries)
+	typewriterPos         int
+	thinkingTypewriterPos int
+	// thinkingTouched is set once the user manually toggles the streaming
+	// thinking block; auto expand/collapse stops touching it afterwards.
+	thinkingTouched bool
+	tickCount       int
+	// Markdown render cache keyed by content, valid for one width
+	mdCache      map[string]string
+	mdCacheWidth int
+	// Last content pushed into the viewport (skip redundant re-wraps)
+	lastViewport string
 	// Pending write overlay
 	pendingIndex int
 }
 
 type outputMsg string
-type thinkingMsg string
 type errMsg struct{ err error }
 type doneMsg struct{}
 type toolMsg struct{ call agent.ToolCall }
 type sessionsLoadedMsg struct{ sessions []session.Session }
-type thinkingTickMsg time.Time
 type renderTickMsg time.Time
+
+// toggleLine identifies a clickable toggle in the rendered viewport content.
+// lineIndex is the session line index, or -1 for the streaming-thinking toggle.
+type toggleLine struct {
+	kind      string // "thinking" | "tool"
+	lineIndex int
+}
 
 func NewModel(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config) Model {
 	input := textinput.New()
@@ -159,30 +182,33 @@ func NewModel(ctx context.Context, runner Runner, manager SessionManager, store 
 	vp := viewport.New(80, 10)
 
 	return Model{
-		ctx:           ctx,
-		runner:        runner,
-		manager:       manager,
-		store:         store,
-		applier:       applier,
-		state:         state,
-		cfg:           cfg,
-		input:         input,
-		viewport:      vp,
-		status:        buildStatus(state.Model, state.Workspace, state.Mode),
-		events:        make(chan tea.Msg, 256),
-		expandedTools: make(map[int]bool),
+		ctx:              ctx,
+		runner:           runner,
+		manager:          manager,
+		store:            store,
+		applier:          applier,
+		state:            state,
+		cfg:              cfg,
+		input:            input,
+		viewport:         vp,
+		status:           buildStatus(cfg.Agent.Name, state.Model, state.Workspace, state.Mode),
+		events:           make(chan tea.Msg, 256),
+		expandedTools:    make(map[int]bool),
+		expandedThinking: make(map[int]bool),
+		toggleTargets:    make(map[int]toggleLine),
+		mdCache:          make(map[string]string),
 	}
 }
 
-func buildStatus(model, workspace, mode string) string {
-	return fmt.Sprintf("model=%s mode=%s | %s", model, mode, workspace)
+func buildStatus(agent, model, workspace, mode string) string {
+	return fmt.Sprintf("agent=%s model=%s mode=%s | %s", agent, model, mode, workspace)
 }
 
 // --- slash.EffectContext implementation ---
 
-func (m *Model) Mode() string         { return m.state.Mode }
-func (m *Model) Model() string        { return m.state.Model }
-func (m *Model) Workspace() string    { return m.state.Workspace }
+func (m *Model) Mode() string      { return m.state.Mode }
+func (m *Model) Model() string     { return m.state.Model }
+func (m *Model) Workspace() string { return m.state.Workspace }
 
 func (m *Model) SetMode(mode string) {
 	parsed := safety.ParseMode(mode)
@@ -199,7 +225,7 @@ func (m *Model) NewSession(mode, model, workspace string) error {
 		return err
 	}
 	m.state.Mode = m.manager.Current().Mode
-	m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
 	m.updateViewport()
 	return nil
 }
@@ -240,7 +266,7 @@ func (m *Model) SwitchSession(id string) error {
 	}
 	m.state.Messages = session.LinesToMessages(m.manager.CurrentLines())
 	m.state.Mode = m.manager.Current().Mode
-	m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
 	m.updateViewport()
 	return nil
 }
@@ -262,10 +288,25 @@ func (m *Model) OpenOverlay(name string) {
 		m.configProvider = ""
 		m.providerIndex = 0
 		m.input.Placeholder = ""
+	case "agent":
+		m.openOverlay(overlayAgent)
+		m.agentIndex = 0
 	}
 }
 
-func (m *Model) CloseOverlay()       { m.closeOverlay() }
+// SetAgent activates the named agent persona and persists the choice.
+func (m *Model) SetAgent(name string) error {
+	if !m.cfg.SetAgent(name) {
+		return fmt.Errorf("unknown agent: %s", name)
+	}
+	if err := m.cfg.SaveConfigToDisk(); err != nil {
+		return fmt.Errorf("save agent: %w", err)
+	}
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
+	return nil
+}
+
+func (m *Model) CloseOverlay()         { m.closeOverlay() }
 func (m *Model) CloseSlashCompletion() { m.closeSlashCompletion() }
 
 func (m *Model) SetInput(value string) {
@@ -284,8 +325,10 @@ func (m *Model) AppendLine(line slash.LineInfo) {
 	m.updateViewport()
 }
 
-func (m *Model) RefreshView()  { m.updateViewport() }
-func (m *Model) UpdateStatus() { m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) }
+func (m *Model) RefreshView() { m.updateViewport() }
+func (m *Model) UpdateStatus() {
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
+}
 
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(
@@ -301,14 +344,8 @@ func (m Model) loadSessionsCmd() tea.Cmd {
 	}
 }
 
-func (m Model) startThinkingTick() tea.Cmd {
-	return tea.Tick(500 * time.Millisecond, func(t time.Time) tea.Msg {
-		return thinkingTickMsg(t)
-	})
-}
-
 func (m Model) startRenderTick() tea.Cmd {
-	return tea.Tick(150 * time.Millisecond, func(t time.Time) tea.Msg {
+	return tea.Tick(150*time.Millisecond, func(t time.Time) tea.Msg {
 		return renderTickMsg(t)
 	})
 }
@@ -337,7 +374,7 @@ func (m *Model) updateMode(newMode string) {
 		setter.SetMode(string(parsed))
 	}
 	_ = m.manager.UpdateMode(string(parsed))
-	m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
 }
 
 // --- line rendering ---
@@ -349,41 +386,110 @@ func (m *Model) appendLine(line session.Line) {
 
 func (m *Model) updateViewport() {
 	content := m.renderLines()
+	m.lastViewport = content
 	m.viewport.SetContent(content)
 	m.viewport.GotoBottom()
 }
 
+// updateViewportStreaming repaints during agent streaming. Unlike
+// updateViewport it keeps the user's scroll position: repainting every tick
+// with GotoBottom would otherwise yank the viewport down ~7x/second, making
+// history unreadable while the agent works.
+func (m *Model) updateViewportStreaming() {
+	content := m.renderLines()
+	if content == m.lastViewport {
+		return
+	}
+	m.lastViewport = content
+	atBottom := m.viewport.AtBottom()
+	m.viewport.SetContent(content)
+	if atBottom {
+		m.viewport.GotoBottom()
+	}
+}
+
+// revealPos advances a typewriter offset through s, adaptively: the reveal
+// accelerates for long content so it always catches up shortly after the last
+// chunk arrives. The returned offset is a rune boundary.
+func revealPos(s string, pos int) int {
+	if pos >= len(s) {
+		return len(s)
+	}
+	pos += max(4, (len(s)-pos)/3)
+	if pos > len(s) {
+		pos = len(s)
+	}
+	for pos < len(s) && !utf8.RuneStart(s[pos]) {
+		pos++
+	}
+	return pos
+}
+
 func (m *Model) renderLines() string {
 	lines := m.manager.CurrentLines()
+	m.toggleTargets = make(map[int]toggleLine)
 	var result []string
 	whiteDot := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).Render("●")
 	greenDot := lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Render("●")
 	redDot := lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("●")
 	grayDot := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("●")
 
+	// contentRow tracks the cumulative viewport ROW index. toggleTargets must
+	// be keyed by rows as the viewport actually displays them: bubbles'
+	// viewport soft-wraps any content line wider than its width into multiple
+	// rows, so counting only "\n" shifts every toggle below a wide line (tool
+	// outputs, long user messages) and clicks land on the wrong row.
+	vw := m.viewport.Width
+	contentRowNo := 0
+	rowsOf := func(s string) int {
+		rows := 0
+		for _, seg := range strings.Split(s, "\n") {
+			if vw <= 0 || lipgloss.Width(seg) <= vw {
+				rows++
+				continue
+			}
+			wrapped := lipgloss.NewStyle().Width(vw).MaxWidth(vw).Render(seg)
+			rows += strings.Count(wrapped, "\n") + 1
+		}
+		return rows
+	}
+	appendContent := func(s string) {
+		result = append(result, s)
+		contentRowNo += rowsOf(s)
+	}
+	// toggleAt records a toggle target at the last row that appendContent(s)
+	// will occupy, before any further content is appended.
+	toggleAt := func(target toggleLine, s string) {
+		rows := rowsOf(s)
+		result = append(result, s)
+		m.toggleTargets[contentRowNo+rows-1] = target
+		contentRowNo += rows
+	}
+
 	for i, line := range lines {
 		switch line.Type {
 		case "user":
 			userStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2)
-			result = append(result, whiteDot+" "+userStyle.Render(line.Content))
+			appendContent(whiteDot + " " + userStyle.Render(line.Content))
 		case "assistant":
-			rendered := m.renderMarkdownCached(line.Content)
 			contentWidth := max(20, m.viewport.Width-4)
 			assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
-			result = append(result, whiteDot+" "+assistantStyle.Render(rendered))
-			// Show thinking content if present
+			// Thinking happens before the answer is spoken, so it renders above
+			// the assistant message (and can be collapsed back to its label).
 			if line.Thinking != "" {
 				thinkingToggle := "▸ thinking"
 				if m.expandedThinking[i] {
 					thinkingToggle = "▾ thinking"
 				}
 				thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2)
-				result = append(result, grayDot+" "+thinkingStyle.Render(thinkingToggle))
+				toggleAt(toggleLine{kind: "thinking", lineIndex: i}, grayDot+" "+thinkingStyle.Render(thinkingToggle))
 				if m.expandedThinking[i] {
 					thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4).Width(contentWidth)
-					result = append(result, thinkingStyleExpanded.Render(line.Thinking))
+					appendContent(thinkingStyleExpanded.Render(line.Thinking))
 				}
 			}
+			rendered := m.renderMarkdownCached(line.Content)
+			appendContent(whiteDot + " " + assistantStyle.Render(rendered))
 		case "tool":
 			dot := greenDot
 			if line.Failed {
@@ -395,7 +501,7 @@ func (m *Model) renderLines() string {
 			}
 			summary := toolInputSummary(line.ToolName, line.ToolInput)
 			toolLine := toolStyle.PaddingLeft(2).Render(fmt.Sprintf("%s(%s)", line.ToolName, summary))
-			result = append(result, dot+" "+toolLine)
+			appendContent(dot + " " + toolLine)
 			if line.ToolOutput != "" {
 				outputStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("7"))
 				if line.Failed {
@@ -410,48 +516,63 @@ func (m *Model) renderLines() string {
 					// Diff lines: color by prefix
 					rendered := renderDiffLine(ol, outputStyle)
 					if j == 0 {
-						result = append(result, "  ⎿ "+rendered)
+						appendContent("  ⎿ " + rendered)
 					} else {
-						result = append(result, "    "+rendered)
+						appendContent("    " + rendered)
 					}
 				}
 			}
 		case "slash":
-			result = append(result, lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render(line.Content))
+			appendContent(lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render(line.Content))
 		case "system":
-			result = append(result, grayDot+" "+lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2).Render(line.Content))
+			appendContent(grayDot + " " + lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2).Render(line.Content))
 		case "clear":
-			result = append(result, lipgloss.NewStyle().Foreground(lipgloss.Color("14")).Render("--- session cleared ---"))
+			appendContent(lipgloss.NewStyle().Foreground(lipgloss.Color("14")).Render("--- session cleared ---"))
 		case "error":
-			result = append(result, redDot+" "+styleError.PaddingLeft(2).Render(line.Content))
+			appendContent(redDot + " " + styleError.PaddingLeft(2).Render(line.Content))
 		case "pending":
-			result = append(result, line.Content)
+			appendContent(line.Content)
 		}
 	}
-	// Show streaming response with markdown rendering (debounced via renderTickMsg)
-	if m.currentResponse != "" {
-		rendered := m.renderMarkdownCached(m.currentResponse)
+	// Streaming block: thinking usually arrives first and must stay visible
+	// while it streams (typewriter), independent of whether answer text has
+	// started. Both blocks are gated on their own content, not on each other.
+	if m.currentResponse != "" || m.thinkingContent != "" {
 		contentWidth := max(20, m.viewport.Width-4)
-		assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
-		result = append(result, whiteDot+" "+assistantStyle.Render(rendered))
-		// Show thinking content during streaming
 		if m.thinkingContent != "" {
 			thinkingToggle := "▸ thinking"
 			if m.expandedThinking[-1] {
 				thinkingToggle = "▾ thinking"
 			}
 			thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2)
-			result = append(result, grayDot+" "+thinkingStyle.Render(thinkingToggle))
+			toggleAt(toggleLine{kind: "thinking", lineIndex: -1}, grayDot+" "+thinkingStyle.Render(thinkingToggle))
 			if m.expandedThinking[-1] {
 				thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4).Width(contentWidth)
-				result = append(result, thinkingStyleExpanded.Render(m.thinkingContent))
+				appendContent(thinkingStyleExpanded.Render(visibleSlice(m.thinkingContent, m.thinkingTypewriterPos)))
 			}
+		}
+		if m.currentResponse != "" {
+			rendered := m.renderMarkdownStream(visibleSlice(m.currentResponse, m.typewriterPos))
+			assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
+			appendContent(whiteDot + " " + assistantStyle.Render(rendered))
 		}
 	} else if m.busy {
 		dots := strings.Repeat(".", m.thinkingPhase+1)
-		result = append(result, grayDot+" "+styleDim.PaddingLeft(2).Render("thinking"+dots))
+		appendContent(grayDot + " " + styleDim.PaddingLeft(2).Render("thinking"+dots))
 	}
 	return strings.Join(result, "\n")
+}
+
+// visibleSlice returns s[:pos] snapped forward to a rune boundary, so the
+// typewriter never cuts a multi-byte character in half.
+func visibleSlice(s string, pos int) string {
+	if pos >= len(s) {
+		return s
+	}
+	for pos > 0 && pos < len(s) && !utf8.RuneStart(s[pos]) {
+		pos++
+	}
+	return s[:pos]
 }
 
 // --- generic list rendering ---
@@ -481,23 +602,23 @@ func renderSelectList(header string, items []string, current string, selectedInd
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case thinkingTickMsg:
-		if m.busy && m.currentResponse == "" {
-			m.thinkingPhase = (m.thinkingPhase + 1) % 3
-			m.updateViewport()
-			return m, m.startThinkingTick()
-		}
-		// Content arriving — thinkingTick no longer needed, renderTick handles updates
-		return m, nil
-	case thinkingMsg:
-		m.thinkingContent += string(msg)
-		return m, nil
 	case renderTickMsg:
-		if m.busy && m.currentResponse != "" {
-			m.updateViewport()
-			return m, m.startRenderTick()
+		// Single driver while busy: "thinking" dots, thinking typewriter and
+		// answer typewriter all advance here. The tick reschedules itself for
+		// as long as the agent is running — it must never kill its own chain
+		// before the first stream chunk arrives, or nothing repaints until
+		// the response completes.
+		if !m.busy {
+			return m, nil
 		}
-		return m, nil
+		m.tickCount++
+		if m.currentResponse == "" && m.thinkingContent == "" && m.tickCount%4 == 0 {
+			m.thinkingPhase = (m.thinkingPhase + 1) % 3
+		}
+		m.typewriterPos = revealPos(m.currentResponse, m.typewriterPos)
+		m.thinkingTypewriterPos = revealPos(m.thinkingContent, m.thinkingTypewriterPos)
+		m.updateViewportStreaming()
+		return m, m.startRenderTick()
 	case sessionsLoadedMsg:
 		m.sessionList = msg.sessions
 		return m, nil
@@ -510,6 +631,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.mdRenderer = nil // invalidate cached renderer for new width
 		m.updateViewport()
 		return m, nil
+	case tea.MouseMsg:
+		return m.handleMouse(msg)
 	case tea.KeyMsg:
 		// Overlay mode dispatch
 		if m.overlay != overlayNone {
@@ -523,22 +646,36 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case outputMsg:
 		content := string(msg)
 		if strings.HasPrefix(content, "\x00thinking:") {
-			m.thinkingContent += strings.TrimPrefix(content, "\x00thinking:")
+			chunk := strings.TrimPrefix(content, "\x00thinking:")
+			// Auto-show thinking while it streams (unless the user took over).
+			if m.thinkingContent == "" && !m.thinkingTouched {
+				m.expandedThinking[-1] = true
+			}
+			m.thinkingContent += chunk
 		} else {
+			// Answer text started — collapse the thinking block back to its
+			// toggle, unless the user toggled it manually.
+			if m.currentResponse == "" && m.thinkingContent != "" && !m.thinkingTouched {
+				m.expandedThinking[-1] = false
+			}
 			m.currentResponse += content
 		}
-		// Don't update viewport on every chunk — renderTick handles periodic markdown updates
 		return m, nil
 	case toolMsg:
 		// Finalize any pending streaming text before appending the tool line,
 		// so the text appears above the tool call in correct order.
-		if m.currentResponse != "" {
+		if m.currentResponse != "" || m.thinkingContent != "" {
 			content := m.currentResponse
 			m.currentResponse = ""
 			thinking := m.thinkingContent
 			m.thinkingContent = ""
 			m.appendLine(session.Line{Type: "assistant", Content: content, Thinking: thinking})
 		}
+		// Reset streaming state so the next segment types out from scratch.
+		m.typewriterPos = 0
+		m.thinkingTypewriterPos = 0
+		m.thinkingTouched = false
+		delete(m.expandedThinking, -1)
 		m.appendLine(session.Line{
 			Type:       "tool",
 			ToolName:   msg.call.Name,
@@ -567,20 +704,32 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		m.cancel = nil
 		m.currentResponse = ""
+		m.typewriterPos = 0
+		m.thinkingContent = ""
+		m.thinkingTypewriterPos = 0
+		if m.interrupted {
+			// User-initiated interrupt already reported; don't stack a
+			// "context canceled" error line on top of it.
+			return m, nil
+		}
 		m.appendLine(session.Line{Type: "error", Content: msg.err.Error()})
-		m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) + " error"
+		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode) + " error"
 		return m, nil
 	case doneMsg:
 		m.busy = false
 		m.cancel = nil
-		if m.currentResponse != "" {
+		if m.currentResponse != "" || m.thinkingContent != "" {
+			m.typewriterPos = len(m.currentResponse)
 			content := m.currentResponse
 			m.currentResponse = ""
 			thinking := m.thinkingContent
 			m.thinkingContent = ""
 			m.appendLine(session.Line{Type: "assistant", Content: content, Thinking: thinking})
 		}
-		m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+		m.thinkingTypewriterPos = 0
+		m.thinkingTouched = false
+		delete(m.expandedThinking, -1)
+		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
 		return m, nil
 	}
 
@@ -601,6 +750,8 @@ func (m Model) handleOverlayKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleModelKeys(msg)
 	case overlayProvider:
 		return m.handleConfigKeys(msg)
+	case overlayAgent:
+		return m.handleAgentKeys(msg)
 	case overlayPending:
 		return m.handlePendingKeys(msg)
 	}
@@ -624,9 +775,22 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cancel = nil
 			m.busy = false
 			m.interrupted = true
+			// Persist whatever already streamed in so the partial answer
+			// survives (and the frozen streaming block doesn't linger).
+			if m.currentResponse != "" || m.thinkingContent != "" {
+				content := m.currentResponse
+				thinking := m.thinkingContent
+				m.currentResponse = ""
+				m.thinkingContent = ""
+				m.typewriterPos = 0
+				m.thinkingTypewriterPos = 0
+				m.thinkingTouched = false
+				delete(m.expandedThinking, -1)
+				m.appendLine(session.Line{Type: "assistant", Content: content, Thinking: thinking})
+			}
 			m.state.Interrupted = true
 			m.appendLine(session.Line{Type: "system", Content: "[interrupt] cancelled"})
-			m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) + " interrupted"
+			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode) + " interrupted"
 			return m, nil
 		}
 		if m.slashOpen {
@@ -652,8 +816,23 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // --- Enter key handling ---
 
 func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
+	// Enter with the slash popup open commits the highlighted suggestion
+	// first, so "/m" + Enter runs the selected /mode or /model instead of
+	// submitting the raw prefix.
+	if m.slashOpen && len(m.slashSuggestions) > 0 {
+		m.applyCurrentSlashSuggestion()
+	}
+	emptyInput := strings.TrimSpace(m.input.Value()) == ""
+	// Streaming thinking stays toggleable while the agent runs (this is when
+	// users most often want to peek at or hide the live thinking text).
+	if m.pending == nil && emptyInput && m.busy && m.thinkingContent != "" {
+		m.thinkingTouched = true
+		m.expandedThinking[-1] = !m.expandedThinking[-1]
+		m.updateViewport()
+		return m, nil
+	}
 	// Tool/thinking expansion when input is empty
-	if !m.busy && m.pending == nil && strings.TrimSpace(m.input.Value()) == "" {
+	if !m.busy && m.pending == nil && emptyInput {
 		lines := m.manager.CurrentLines()
 		if len(lines) > 0 && m.viewport.AtBottom() {
 			// Try thinking expansion first (more specific)
@@ -696,6 +875,58 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 	return m.startAgent(value)
 }
 
+// --- mouse handling ---
+
+// handleMouse toggles a clickable element (currently the thinking header)
+// when the user clicks on it. Clicking "▸ thinking" expands the thinking
+// content; clicking "▾ thinking" collapses it back to the label.
+func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+	if m.overlay != overlayNone {
+		return m, nil
+	}
+	cl, ok := m.contentLineAt(msg.X, msg.Y)
+	if !ok {
+		return m, nil
+	}
+	target, ok := m.toggleTargets[cl]
+	if !ok {
+		return m, nil
+	}
+	switch target.kind {
+	case "thinking":
+		m.expandedThinking[target.lineIndex] = !m.expandedThinking[target.lineIndex]
+		if target.lineIndex == -1 {
+			// Manual toggle on the streaming block: stop auto expand/collapse.
+			m.thinkingTouched = true
+		}
+	case "tool":
+		m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
+	}
+	m.updateViewport()
+	return m, nil
+}
+
+// contentLineAt maps a terminal click position (0-based X/Y as delivered by
+// tea.MouseMsg) to the viewport content line index. The screen layout is:
+//
+//	row 0            -> status bar
+//	rows 1..Height   -> viewport body (left border at col 0, content at col 1)
+//
+// It returns false when the click falls outside the viewport body.
+func (m Model) contentLineAt(x, y int) (int, bool) {
+	vr := y - 1
+	if vr < 0 || vr >= m.viewport.Height {
+		return 0, false
+	}
+	if x < 1 {
+		return 0, false
+	}
+	return vr + m.viewport.YOffset, true
+}
+
 // --- slash command result dispatch ---
 
 func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, tea.Cmd) {
@@ -732,6 +963,10 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 		m.providerIndex = 0
 		m.input.Placeholder = ""
 		return m, nil
+	case slash.ActionShowAgents:
+		m.openOverlay(overlayAgent)
+		m.agentIndex = 0
+		return m, nil
 	}
 
 	// Fallback: append slash output line
@@ -762,6 +997,11 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 	}
 	m.currentResponse = ""
 	m.thinkingContent = ""
+	m.typewriterPos = 0
+	m.thinkingTypewriterPos = 0
+	m.thinkingTouched = false
+	m.tickCount = 0
+	delete(m.expandedThinking, -1)
 	m.closeSlashCompletion()
 	m.input.SetValue("")
 	if m.cfg.APIKey() == "" {
@@ -771,7 +1011,7 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 	m.busy = true
 	m.interrupted = false
 	m.state.Interrupted = false
-	m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) + " running"
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode) + " running"
 	runCtx, cancel := context.WithCancel(m.ctx)
 	m.cancel = cancel
 	go func(input string) {
@@ -787,7 +1027,7 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 		}
 		m.events <- doneMsg{}
 	}(value)
-	return m, tea.Batch(m.startThinkingTick(), m.startRenderTick())
+	return m, m.startRenderTick()
 }
 
 // --- overlay key handlers ---
@@ -926,9 +1166,14 @@ func (m Model) startAgentContinue() (tea.Model, tea.Cmd) {
 	m.busy = true
 	m.currentResponse = ""
 	m.thinkingContent = ""
+	m.typewriterPos = 0
+	m.thinkingTypewriterPos = 0
+	m.thinkingTouched = false
+	m.tickCount = 0
+	delete(m.expandedThinking, -1)
 	m.interrupted = false
 	m.state.Interrupted = false
-	m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode) + " running"
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode) + " running"
 	runCtx, cancel := context.WithCancel(m.ctx)
 	m.cancel = cancel
 	go func() {
@@ -944,7 +1189,7 @@ func (m Model) startAgentContinue() (tea.Model, tea.Cmd) {
 		}
 		m.events <- doneMsg{}
 	}()
-	return m, tea.Batch(m.startThinkingTick(), m.startRenderTick())
+	return m, m.startRenderTick()
 }
 
 func (m Model) handleModeKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -970,8 +1215,28 @@ func (m Model) handleModeKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// modelSelectLabel renders a model row as "Display Name (id) [thinking, vision]".
+func modelSelectLabel(info config.ModelInfo) string {
+	name := info.DisplayName
+	if name == "" {
+		name = info.ID
+	}
+	label := name + " (" + info.ID + ")"
+	var caps []string
+	if info.Thinking {
+		caps = append(caps, "thinking")
+	}
+	if info.Vision {
+		caps = append(caps, "vision")
+	}
+	if len(caps) > 0 {
+		label += " [" + strings.Join(caps, ", ") + "]"
+	}
+	return label
+}
+
 func (m Model) handleModelKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	models := m.cfg.Models()
+	models := m.cfg.ModelList()
 	if len(models) == 0 {
 		m.closeOverlay()
 		return m, nil
@@ -991,12 +1256,57 @@ func (m Model) handleModelKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeyEnter:
-		selectedModel := models[m.modelIndex]
-		m.cfg.Model.Name = selectedModel
-		m.state.Model = selectedModel
-		m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+		selected := models[m.modelIndex]
+		m.cfg.Model.Name = selected.ID
+		m.state.Model = selected.ID
+		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
 		if err := m.cfg.SaveConfigToDisk(); err != nil {
 			m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save config: %v", err)})
+		}
+		m.closeOverlay()
+		return m, nil
+	}
+	return m, nil
+}
+
+// agentSelectLabel renders an agent row as "name — description".
+func agentSelectLabel(def config.AgentDef) string {
+	if def.Description == "" {
+		return def.Name
+	}
+	return def.Name + " — " + def.Description
+}
+
+func (m Model) handleAgentKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	agents := m.cfg.AgentList()
+	if len(agents) == 0 {
+		m.closeOverlay()
+		return m, nil
+	}
+	switch msg.Type {
+	case tea.KeyEsc, tea.KeyCtrlC:
+		m.closeOverlay()
+		return m, nil
+	case tea.KeyUp:
+		if m.agentIndex > 0 {
+			m.agentIndex--
+		}
+		return m, nil
+	case tea.KeyDown:
+		if m.agentIndex < len(agents)-1 {
+			m.agentIndex++
+		}
+		return m, nil
+	case tea.KeyEnter:
+		selected := agents[m.agentIndex]
+		if !m.cfg.SetAgent(selected.Name) {
+			m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("unknown agent: %s", selected.Name)})
+		} else {
+			m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("switched to agent %s", selected.Name)})
+			if err := m.cfg.SaveConfigToDisk(); err != nil {
+				m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save agent: %v", err)})
+			}
+			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
 		}
 		m.closeOverlay()
 		return m, nil
@@ -1067,10 +1377,10 @@ func (m Model) handleConfigKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			// Switch to the configured provider and update model
 			m.cfg.Provider.Type = m.configProvider
-			models := m.cfg.Models()
+			models := m.cfg.ModelList()
 			if len(models) > 0 {
-				m.cfg.Model.Name = models[0]
-				m.state.Model = models[0]
+				m.cfg.Model.Name = models[0].ID
+				m.state.Model = models[0].ID
 			}
 			m.state.Mode = m.cfg.Mode
 			if err := m.cfg.SaveKeysToDisk(); err != nil {
@@ -1083,7 +1393,7 @@ func (m Model) handleConfigKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("provider %s configured", m.configProvider)})
 			}
 			m.closeOverlay()
-			m.status = buildStatus(m.state.Model, m.state.Workspace, m.state.Mode)
+			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
 			return m, nil
 		}
 		var cmd tea.Cmd
@@ -1227,9 +1537,29 @@ func (m Model) renderOverlay() string {
 	case overlayMode:
 		return renderSelectList("Select mode (↑↓ select, Enter confirm, Esc cancel):", modeList, m.state.Mode, m.modeIndex)
 	case overlayModel:
-		return renderSelectList("Select model (↑↓ select, Enter confirm, Esc cancel):", m.cfg.Models(), m.state.Model, m.modelIndex)
+		models := m.cfg.ModelList()
+		labels := make([]string, len(models))
+		current := ""
+		for i, info := range models {
+			labels[i] = modelSelectLabel(info)
+			if info.ID == m.state.Model {
+				current = labels[i]
+			}
+		}
+		return renderSelectList("Select model (↑↓ select, Enter confirm, Esc cancel):", labels, current, m.modelIndex)
 	case overlayProvider:
 		return m.renderConfigStep()
+	case overlayAgent:
+		agents := m.cfg.AgentList()
+		labels := make([]string, len(agents))
+		current := ""
+		for i, def := range agents {
+			labels[i] = agentSelectLabel(def)
+			if def.Name == m.cfg.Agent.Name {
+				current = labels[i]
+			}
+		}
+		return renderSelectList("Select agent (↑↓ select, Enter confirm, Esc cancel):", labels, current, m.agentIndex)
 	case overlayPending:
 		return renderSelectList("Pending write (↑↓ select, Enter confirm, Esc cancel):", pendingOptions, "", m.pendingIndex)
 	}
@@ -1241,9 +1571,9 @@ func (m Model) renderConfigStep() string {
 	case 1:
 		return renderSelectList("Select provider (↑↓ select, Enter confirm, Esc cancel):", m.cfg.ProviderList(), m.cfg.Provider.Type, m.providerIndex)
 	case 2:
-		return m.renderConfigPrompt("Base URL for " + m.configProvider, "Type below, Enter to submit (empty = keep default), Esc to cancel")
+		return m.renderConfigPrompt("Base URL for "+m.configProvider, "Type below, Enter to submit (empty = keep default), Esc to cancel")
 	case 3:
-		return m.renderConfigPrompt("API key for " + m.configProvider, "Type below, Enter to submit, Esc to cancel")
+		return m.renderConfigPrompt("API key for "+m.configProvider, "Type below, Enter to submit, Esc to cancel")
 	}
 	return ""
 }
@@ -1352,13 +1682,41 @@ func min(a int, b int) int {
 // renderDiffLine renders a diff line with colored backgrounds:
 // lines starting with "-" get dark red background, "+" get dark green background,
 // other lines use the base style.
-// renderMarkdownCached renders markdown content using a cached glamour renderer,
-// recreating it only when the width changes. Falls back to plain text on error.
+// renderMarkdownCached renders markdown using a cached glamour renderer and a
+// per-content result cache. Session history is immutable, so every repaint
+// during streaming hits the cache instead of re-running glamour (which is by
+// far the hottest path on long sessions). Falls back to plain text on error.
 func (m *Model) renderMarkdownCached(content string) string {
 	if content == "" {
 		return ""
 	}
 	width := max(20, m.viewport.Width-4)
+	if m.mdCache == nil || m.mdCacheWidth != width {
+		m.mdCache = make(map[string]string)
+		m.mdCacheWidth = width
+	}
+	if rendered, ok := m.mdCache[content]; ok {
+		return rendered
+	}
+	rendered := m.renderMarkdownWith(content, width)
+	// Crude size cap: drop the cache rather than growing without bound.
+	if len(m.mdCache) >= 512 {
+		m.mdCache = make(map[string]string)
+	}
+	m.mdCache[content] = rendered
+	return rendered
+}
+
+// renderMarkdownStream is for the growing streaming prefix, which changes on
+// every tick and would only churn the cache.
+func (m *Model) renderMarkdownStream(content string) string {
+	if content == "" {
+		return ""
+	}
+	return m.renderMarkdownWith(content, max(20, m.viewport.Width-4))
+}
+
+func (m *Model) renderMarkdownWith(content string, width int) string {
 	if m.mdRenderer == nil || m.mdWidth != width {
 		renderer, err := glamour.NewTermRenderer(
 			glamour.WithStyles(styles.DarkStyleConfig),
@@ -1495,7 +1853,7 @@ func Run(ctx context.Context, runner Runner, manager SessionManager, store Sessi
 	// Start with a new session on every launch
 	_, _ = manager.NewSession(state.Mode, state.Model, state.Workspace)
 	model := NewModel(ctx, runner, manager, store, applier, state, cfg)
-	options := []tea.ProgramOption{tea.WithInput(os.Stdin), tea.WithOutput(os.Stdout), tea.WithAltScreen()}
+	options := []tea.ProgramOption{tea.WithInput(os.Stdin), tea.WithOutput(os.Stdout), tea.WithAltScreen(), tea.WithMouseCellMotion()}
 	program := tea.NewProgram(model, options...)
 
 	// Start event pump goroutine: reads from m.events and delivers messages
@@ -1571,6 +1929,34 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 			}
 		}
 
+		// /agent needs config access for listing and switching, which slash
+		// commands don't have — handle it before the generic dispatcher.
+		if strings.HasPrefix(line, "/agent") {
+			arg := strings.TrimSpace(strings.TrimPrefix(line, "/agent"))
+			if arg == "" {
+				for _, def := range cfg.AgentList() {
+					marker := " "
+					if def.Name == cfg.Agent.Name {
+						marker = "*"
+					}
+					desc := ""
+					if def.Description != "" {
+						desc = " — " + def.Description
+					}
+					fmt.Fprintf(output, "%s %s%s\n", marker, def.Name, desc)
+				}
+			} else if cfg.SetAgent(arg) {
+				if err := cfg.SaveConfigToDisk(); err != nil {
+					fmt.Fprintf(output, "save agent error: %v\n", err)
+				} else {
+					fmt.Fprintf(output, "agent switched to %s\n", arg)
+				}
+			} else {
+				fmt.Fprintf(output, "unknown agent: %s\n", arg)
+			}
+			continue
+		}
+
 		result := slash.Handle(line, state.Mode)
 		if result.Handled {
 			fmt.Fprintln(output, result.Output)
@@ -1578,6 +1964,10 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 				newMode := strings.TrimSpace(strings.TrimPrefix(line, "/mode "))
 				parsed := safety.ParseMode(newMode)
 				state.Mode = string(parsed)
+				// Keep the safety checker in sync — state.Mode is display-only.
+				if setter, ok := applier.(ModeSetter); ok {
+					setter.SetMode(string(parsed))
+				}
 				_ = manager.UpdateMode(string(parsed))
 			}
 			if line == "/clear" {
@@ -1613,6 +2003,11 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 				}
 			}
 		}, func(chunk string) error {
+			// Line mode prints raw output; skip thinking chunks (they carry a
+			// \x00thinking: marker meant for the TUI) to keep pipes clean.
+			if strings.HasPrefix(chunk, "\x00thinking:") {
+				return nil
+			}
 			fmt.Fprint(output, chunk)
 			return nil
 		})
@@ -1653,6 +2048,9 @@ func runLineModeContinue(ctx context.Context, runner Runner, state *session.Stat
 			}
 		}
 	}, func(chunk string) error {
+		if strings.HasPrefix(chunk, "\x00thinking:") {
+			return nil
+		}
 		fmt.Fprint(output, chunk)
 		return nil
 	})

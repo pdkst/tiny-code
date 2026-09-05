@@ -3,9 +3,9 @@
     "type": "anthropic"
   },
   "model": {
-    "name": "claude-sonnet-4-5",
+    "name": "claude-sonnet-5",
     "max_tokens": 4096,
-    "temperature": 0.2,
+    "temperature": 1.0,
     "stream": true
   },
   "workspace": {
@@ -29,5 +29,8 @@
   "session": {
     "history_limit": 100,
     "autosave": true
+  },
+  "agent": {
+    "name": "default"
   }
 }

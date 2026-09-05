@@ -17,11 +17,62 @@ type Config struct {
 	Mode      string          `json:"mode"`
 	Shell     ShellConfig     `json:"shell"`
 	Session   SessionConfig   `json:"session"`
-	// loaded from keys.json / models.json, not serialized to main config
+	API       APIConfig       `json:"api"`
+	Agent     AgentConfig     `json:"agent"`
+	// loaded from keys.json / models.json / agents.json / mcp.json, not serialized to main config
 	ProviderKeys   map[string]ProviderCredentials `json:"-"`
-	ProviderModels map[string][]string            `json:"-"`
+	ProviderModels map[string][]ModelInfo         `json:"-"`
+	AgentDefs      []AgentDef                     `json:"-"`
+	MCPServers     map[string]MCPServerConfig     `json:"-"`
 	// config file path for persistence
 	configPath string `json:"-"`
+}
+
+// MCPServerConfig describes one MCP server connection. Exactly one of Command
+// (stdio transport) or URL (streamable HTTP transport) is used, preferring URL.
+type MCPServerConfig struct {
+	Command        string            `json:"command,omitempty"`
+	Args           []string          `json:"args,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	URL            string            `json:"url,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Disabled       bool              `json:"disabled,omitempty"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
+}
+
+// CallTimeout returns the per-call timeout in seconds, defaulting to 30.
+func (c MCPServerConfig) CallTimeout() int {
+	if c.TimeoutSeconds > 0 {
+		return c.TimeoutSeconds
+	}
+	return 30
+}
+
+// AgentConfig names the active agent persona; the prompt itself lives in AgentDefs.
+type AgentConfig struct {
+	Name string `json:"name"`
+}
+
+// AgentDef describes a selectable agent persona: display metadata plus the
+// system prompt injected into every LLM request while it is active.
+type AgentDef struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Prompt      string `json:"prompt"`
+}
+
+// DefaultSystemPrompt is the built-in coding assistant persona, also the
+// prompt of the "default" agent in agents.json.
+const DefaultSystemPrompt = "You are tiny-code, a local coding assistant. You have tools available to read files, write files, edit files, list directories, search text, run shell commands, and delegate tasks to sub-agents. Use these tools when needed to complete the user's request."
+
+// ModelInfo describes a selectable model: display name plus capability metadata.
+type ModelInfo struct {
+	ID          string  `json:"id"`
+	DisplayName string  `json:"display_name"`
+	MaxTokens   int     `json:"max_tokens,omitempty"`  // max output tokens; 0 = fall back to model.max_tokens
+	Temperature float64 `json:"temperature,omitempty"` // recommended sampling temperature; 0 = fall back
+	Thinking    bool    `json:"thinking,omitempty"`    // supports reasoning/thinking output
+	Vision      bool    `json:"vision,omitempty"`      // supports image input
 }
 
 // ProviderCredentials holds the API key and base URL for a provider.
@@ -47,12 +98,104 @@ func (c *Config) BaseURL() string {
 	return c.ProviderKeys[c.Provider.Type].BaseURL
 }
 
-// Models returns the available model list for the current provider.
+// Models returns the model IDs available for the current provider.
 func (c *Config) Models() []string {
+	list := c.ModelList()
+	ids := make([]string, len(list))
+	for i, m := range list {
+		ids[i] = m.ID
+	}
+	return ids
+}
+
+// ModelList returns the full model metadata for the current provider.
+func (c *Config) ModelList() []ModelInfo {
 	if c.ProviderModels == nil {
 		return nil
 	}
 	return c.ProviderModels[c.Provider.Type]
+}
+
+// CurrentModel resolves the active model's metadata, filling unset fields from
+// the global model config and synthesizing an entry for unlisted models.
+func (c *Config) CurrentModel() ModelInfo {
+	for _, m := range c.ModelList() {
+		if m.ID == c.Model.Name {
+			if m.DisplayName == "" {
+				m.DisplayName = m.ID
+			}
+			if m.MaxTokens <= 0 {
+				m.MaxTokens = c.Model.MaxTokens
+			}
+			if m.Temperature <= 0 {
+				m.Temperature = c.Model.Temperature
+			}
+			return m
+		}
+	}
+	return ModelInfo{
+		ID:          c.Model.Name,
+		DisplayName: c.Model.Name,
+		MaxTokens:   c.Model.MaxTokens,
+		Temperature: c.Model.Temperature,
+	}
+}
+
+// AgentsPath returns the path to ~/.tinycode/agents.json.
+func (c *Config) AgentsPath() string {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(homeDir, ".tinycode", "agents.json")
+}
+
+// AgentList returns the agent persona definitions, falling back to defaults
+// when none were loaded from disk.
+func (c *Config) AgentList() []AgentDef {
+	if len(c.AgentDefs) > 0 {
+		return c.AgentDefs
+	}
+	return defaultAgents()
+}
+
+// AgentPrompt returns the system prompt of the active agent persona. Unknown
+// or empty names fall back to the built-in default prompt.
+func (c *Config) AgentPrompt() string {
+	for _, a := range c.AgentList() {
+		if a.Name == c.Agent.Name && strings.TrimSpace(a.Prompt) != "" {
+			return a.Prompt
+		}
+	}
+	return DefaultSystemPrompt
+}
+
+// SetAgent activates the named persona. Returns false when no such agent exists.
+func (c *Config) SetAgent(name string) bool {
+	for _, a := range c.AgentList() {
+		if a.Name == name {
+			c.Agent.Name = name
+			return true
+		}
+	}
+	return false
+}
+
+// SaveAgentsToDisk writes AgentDefs to ~/.tinycode/agents.json.
+func (c *Config) SaveAgentsToDisk() error {
+	path := c.AgentsPath()
+	if path == "" {
+		return fmt.Errorf("cannot determine agents path")
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create agents dir: %w", err)
+	}
+	data, err := json.MarshalIndent(c.AgentList(), "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal agents: %w", err)
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o644)
 }
 
 // KeysPath returns the path to ~/.tinycode/keys.json.
@@ -93,6 +236,8 @@ func (c *Config) SaveConfigToDisk() error {
 		Mode:      c.Mode,
 		Shell:     c.Shell,
 		Session:   c.Session,
+		API:       c.API,
+		Agent:     c.Agent,
 	}
 	data, err := json.MarshalIndent(clone, "", "  ")
 	if err != nil {
@@ -180,6 +325,10 @@ type ShellConfig struct {
 	TimeoutSeconds int      `json:"timeout_seconds"`
 }
 
+type APIConfig struct {
+	TimeoutSeconds int `json:"timeout_seconds"`
+}
+
 type SessionConfig struct {
 	HistoryLimit int  `json:"history_limit"`
 	Autosave     bool `json:"autosave"`
@@ -201,14 +350,74 @@ func defaultKeys() map[string]ProviderCredentials {
 	}
 }
 
-func defaultModels() map[string][]string {
-	return map[string][]string{
-		"anthropic": {"claude-sonnet-5", "claude-opus-4-8", "claude-haiku-4-5"},
-		"openai":    {"gpt-5.6", "gpt-5.6-luna", "gpt-5.5"},
-		"glm":       {"glm-5.3", "glm-5.3-flash"},
-		"deepseek":  {"deepseek-v4-pro", "deepseek-v4-flash"},
-		"minimax":   {"MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.5"},
-		"kimi":      {"kimi-k3", "kimi-k2.6", "kimi-k2.5"},
+// defaultModels lists per-provider models, ordered flagship → balanced → lightweight → legacy.
+// max_tokens/temperature follow each vendor's official docs; thinking/vision are capability
+// flags shown in the /model selector. User lists in ~/.tinycode/models.json override these
+// per provider (see loadModels).
+func defaultModels() map[string][]ModelInfo {
+	return map[string][]ModelInfo{
+		// anthropic: Fable is the 2026 flagship tier, above Opus
+		"anthropic": {
+			{ID: "claude-fable-5-1", DisplayName: "Claude Fable 5.1", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "claude-opus-5", DisplayName: "Claude Opus 5", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "claude-sonnet-5", DisplayName: "Claude Sonnet 5", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "claude-haiku-4-5", DisplayName: "Claude Haiku 4.5", MaxTokens: 64000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "claude-opus-4-8", DisplayName: "Claude Opus 4.8", MaxTokens: 64000, Temperature: 1.0, Thinking: true, Vision: true},
+		},
+		"openai": {
+			{ID: "gpt-5.6", DisplayName: "GPT-5.6", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "gpt-5.6-sol", DisplayName: "GPT-5.6 Sol", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "gpt-5.6-terra", DisplayName: "GPT-5.6 Terra", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "gpt-5.6-luna", DisplayName: "GPT-5.6 Luna", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "gpt-5.5", DisplayName: "GPT-5.5", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "gpt-5.5-codex", DisplayName: "GPT-5.5 Codex", MaxTokens: 128000, Temperature: 1.0, Thinking: true},
+		},
+		"glm": {
+			{ID: "glm-5.3", DisplayName: "GLM-5.3", MaxTokens: 131072, Temperature: 1.0, Thinking: true},
+			{ID: "glm-5.3-flash", DisplayName: "GLM-5.3-Flash", MaxTokens: 131072, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "glm-5.2", DisplayName: "GLM-5.2", MaxTokens: 131072, Temperature: 1.0, Thinking: true},
+		},
+		"deepseek": {
+			{ID: "deepseek-v4-pro", DisplayName: "DeepSeek-V4-Pro", MaxTokens: 65536, Temperature: 1.0, Thinking: true},
+			{ID: "deepseek-v4-flash", DisplayName: "DeepSeek-V4-Flash", MaxTokens: 65536, Temperature: 1.0, Thinking: true},
+		},
+		"minimax": {
+			{ID: "MiniMax-M3", DisplayName: "MiniMax-M3", MaxTokens: 262144, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "MiniMax-M2.7", DisplayName: "MiniMax-M2.7", MaxTokens: 131072, Temperature: 1.0, Thinking: true},
+			{ID: "MiniMax-M2.5", DisplayName: "MiniMax-M2.5", MaxTokens: 131072, Temperature: 1.0, Thinking: true},
+		},
+		// kimi-k2.5 was retired 2026-08-31 (API returns 404), so it is not listed
+		"kimi": {
+			{ID: "kimi-k3", DisplayName: "Kimi K3", MaxTokens: 65536, Temperature: 0.6, Thinking: true, Vision: true},
+			{ID: "kimi-k2.7-code", DisplayName: "Kimi K2.7 Code", MaxTokens: 32768, Temperature: 0.6, Thinking: true},
+			{ID: "kimi-k2.6", DisplayName: "Kimi K2.6", MaxTokens: 32768, Temperature: 0.6, Thinking: true, Vision: true},
+		},
+	}
+}
+
+// defaultAgents lists the built-in agent personas shown in /agent. User lists
+// in ~/.tinycode/agents.json replace these entirely (see loadAgents).
+func defaultAgents() []AgentDef {
+	return []AgentDef{
+		{Name: "default", Description: "general coding assistant", Prompt: DefaultSystemPrompt},
+		{
+			Name:        "architect",
+			Description: "design and exploration, no code changes",
+			Prompt: "You are tiny-code running as an architect agent. Focus on understanding and designing: explore the codebase with read/search tools, discuss structure, trade-offs and implementation plans. " +
+				"Prefer explanations and plans over making changes; only write files when the user explicitly asks for it.",
+		},
+		{
+			Name:        "reviewer",
+			Description: "code review and risk analysis",
+			Prompt: "You are tiny-code running as a code reviewer agent. Read the relevant files, then report concrete findings: correctness bugs, security issues, performance risks and style violations. " +
+				"Cite file paths and line references for every finding, order findings by severity, and keep summaries short. Do not modify files.",
+		},
+		{
+			Name:        "writer",
+			Description: "documentation and writing tasks",
+			Prompt: "You are tiny-code running as a writer agent specialized in documentation and prose. Draft, edit and improve markdown documents, comments and README files. " +
+				"Match the language of the user's request, prefer clear complete sentences, and keep code examples minimal and correct.",
+		},
 	}
 }
 
@@ -218,9 +427,9 @@ func Default() Config {
 			Type: "anthropic",
 		},
 		Model: ModelConfig{
-			Name:        "claude-sonnet-4-5",
-			MaxTokens:   4096,
-			Temperature: 0.2,
+			Name:        "claude-sonnet-5",
+			MaxTokens:   8192,
+			Temperature: 1.0,
 			Stream:      true,
 		},
 		Workspace: WorkspaceConfig{Root: "."},
@@ -230,10 +439,15 @@ func Default() Config {
 			Denylist:       []string{"rm -rf", "git reset --hard"},
 			TimeoutSeconds: 30,
 		},
+		API: APIConfig{
+			TimeoutSeconds: 300,
+		},
 		Session: SessionConfig{
 			HistoryLimit: 100,
 			Autosave:     true,
 		},
+		Agent:     AgentConfig{Name: "default"},
+		AgentDefs: defaultAgents(),
 	}
 }
 
@@ -271,15 +485,65 @@ func Load(path string, overrides Overrides) (*Config, error) {
 	if err := loadModels(&cfg, filepath.Join(keysDir, "models.json")); err != nil {
 		return nil, err
 	}
+	if err := loadAgents(&cfg, filepath.Join(keysDir, "agents.json")); err != nil {
+		return nil, err
+	}
 
 	applyEnv(&cfg)
 	applyOverrides(&cfg, overrides)
 	if err := normalize(&cfg); err != nil {
 		return nil, err
 	}
+	if err := cfg.loadMCP(filepath.Join(keysDir, "mcp.json")); err != nil {
+		return nil, err
+	}
 	cfg.configPath = path
 
 	return &cfg, nil
+}
+
+// loadMCP reads MCP server configuration from the user-level mcp.json and the
+// project-level <workspace>/.tinycode/mcp.json; project entries win per server
+// name. Both files use the {"mcpServers": {...}} format (the wrapper key is
+// optional). Missing files are fine; malformed files are ignored so a typo
+// cannot keep the session from starting.
+func (c *Config) loadMCP(userPath string) error {
+	c.MCPServers = map[string]MCPServerConfig{}
+	for _, path := range []string{userPath, filepath.Join(c.Workspace.Root, ".tinycode", "mcp.json")} {
+		servers, err := readMCPFile(path)
+		if err != nil {
+			return err
+		}
+		for name, server := range servers {
+			if strings.TrimSpace(name) == "" {
+				continue
+			}
+			c.MCPServers[name] = server
+		}
+	}
+	return nil
+}
+
+func readMCPFile(path string) (map[string]MCPServerConfig, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, nil // unreadable file: skip instead of failing startup
+	}
+	var wrapped struct {
+		MCPServers map[string]MCPServerConfig `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(data, &wrapped); err == nil && wrapped.MCPServers != nil {
+		return wrapped.MCPServers, nil
+	}
+	// Bare {name: {...}} format without the mcpServers wrapper.
+	var bare map[string]MCPServerConfig
+	if err := json.Unmarshal(data, &bare); err == nil {
+		return bare, nil
+	}
+	return nil, nil // malformed: ignored
 }
 
 func WriteDefault(path string) error {
@@ -316,6 +580,12 @@ func WriteDefault(path string) error {
 			return err
 		}
 	}
+	agentsPath := filepath.Join(tinyDir, "agents.json")
+	if _, err := os.Stat(agentsPath); errors.Is(err, os.ErrNotExist) {
+		if err := writeDefaultAgents(agentsPath); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -333,6 +603,47 @@ func writeDefaultModels(path string) error {
 		return fmt.Errorf("marshal default models: %w", err)
 	}
 	return os.WriteFile(path, append(data, '\n'), 0o644)
+}
+
+func writeDefaultAgents(path string) error {
+	data, err := json.MarshalIndent(defaultAgents(), "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal default agents: %w", err)
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o644)
+}
+
+// loadAgents reads agent personas from agents.json. Unlike models, the user
+// list replaces the defaults entirely so removed built-ins stay removed.
+// Legacy/corrupt files are replaced with defaults (kept live in memory) so the
+// next load succeeds.
+func loadAgents(cfg *Config, path string) error {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		cfg.AgentDefs = defaultAgents()
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read agents: %w", err)
+	}
+	var userAgents []AgentDef
+	if err := json.Unmarshal(data, &userAgents); err != nil {
+		cfg.AgentDefs = defaultAgents()
+		_ = writeDefaultAgents(path) // best effort; defaults are already live in memory
+		return nil
+	}
+	defs := make([]AgentDef, 0, len(userAgents))
+	for _, a := range userAgents {
+		if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Prompt) == "" {
+			continue // drop unusable entries instead of failing the whole load
+		}
+		defs = append(defs, a)
+	}
+	if len(defs) == 0 {
+		defs = defaultAgents()
+	}
+	cfg.AgentDefs = defs
+	return nil
 }
 
 func loadKeys(cfg *Config, path string) error {
@@ -367,11 +678,14 @@ func loadModels(cfg *Config, path string) error {
 	if err != nil {
 		return fmt.Errorf("read models: %w", err)
 	}
-	// Parse user models, then merge with defaults
-	// If a provider's list is [] (empty array), fall back to defaults for that provider
-	userModels := map[string][]string{}
+	// models.json only supports the object format ({id, display_name, ...}).
+	// Legacy ID-string lists and corrupt files are not parsed: they are replaced
+	// with defaults in the new format so the next load succeeds.
+	userModels := map[string][]ModelInfo{}
 	if err := json.Unmarshal(data, &userModels); err != nil {
-		return fmt.Errorf("parse models: %w", err)
+		cfg.ProviderModels = defaultModels()
+		_ = writeDefaultModels(path) // best effort; defaults are already live in memory
+		return nil
 	}
 	defaults := defaultModels()
 	// Start with defaults, overlay user values (empty [] → keep defaults)
@@ -443,8 +757,17 @@ func normalize(cfg *Config) error {
 	if cfg.Shell.TimeoutSeconds <= 0 {
 		cfg.Shell.TimeoutSeconds = 30
 	}
+	if cfg.Model.MaxTokens <= 0 {
+		cfg.Model.MaxTokens = 8192
+	}
+	if cfg.API.TimeoutSeconds <= 0 {
+		cfg.API.TimeoutSeconds = 300
+	}
 	if cfg.Session.HistoryLimit <= 0 {
 		cfg.Session.HistoryLimit = 100
+	}
+	if cfg.Agent.Name == "" {
+		cfg.Agent.Name = "default"
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package slash
 
 import (
+	"fmt"
 	"testing"
 )
 
@@ -158,5 +159,68 @@ func TestCommandsList(t *testing.T) {
 	defs := Commands()
 	if len(defs) < 8 {
 		t.Fatalf("expected at least 8 command definitions, got %d", len(defs))
+	}
+}
+
+type fakeEffectContext struct {
+	setAgent string
+	setErr   error
+	lastMode string
+}
+
+func (f *fakeEffectContext) Mode() string                            { return "read" }
+func (f *fakeEffectContext) SetMode(mode string)                     { f.lastMode = mode }
+func (f *fakeEffectContext) Model() string                           { return "test-model" }
+func (f *fakeEffectContext) Workspace() string                       { return "." }
+func (f *fakeEffectContext) NewSession(string, string, string) error { return nil }
+func (f *fakeEffectContext) ClearSession() error                     { return nil }
+func (f *fakeEffectContext) RenameSession(string) error              { return nil }
+func (f *fakeEffectContext) ListSessions() ([]SessionInfo, error)    { return nil, nil }
+func (f *fakeEffectContext) SwitchSession(string) error              { return nil }
+func (f *fakeEffectContext) SetAgent(name string) error {
+	f.setAgent = name
+	return f.setErr
+}
+func (f *fakeEffectContext) OpenOverlay(string)    {}
+func (f *fakeEffectContext) CloseOverlay()         {}
+func (f *fakeEffectContext) SetInput(string)       {}
+func (f *fakeEffectContext) AppendLine(LineInfo)   {}
+func (f *fakeEffectContext) RefreshView()          {}
+func (f *fakeEffectContext) UpdateStatus()         {}
+func (f *fakeEffectContext) CloseSlashCompletion() {}
+
+func TestHandleAgentShow(t *testing.T) {
+	result := Handle("/agent", "read")
+	if !result.Handled {
+		t.Fatal("expected /agent to be handled")
+	}
+	if result.Action != ActionShowAgents {
+		t.Fatalf("expected ActionShowAgents, got %v", result.Action)
+	}
+}
+
+func TestHandleAgentSwitchRunsEffect(t *testing.T) {
+	result := Handle("/agent reviewer", "read")
+	if !result.Handled {
+		t.Fatal("expected /agent reviewer to be handled")
+	}
+	if result.Effect == nil {
+		t.Fatal("expected switch effect")
+	}
+	ctx := &fakeEffectContext{}
+	applied := result.Effect(ctx)
+	if ctx.setAgent != "reviewer" {
+		t.Fatalf("expected SetAgent(reviewer), got %q", ctx.setAgent)
+	}
+	if applied.Output != "agent switched to reviewer" {
+		t.Fatalf("unexpected output: %q", applied.Output)
+	}
+
+	// Unknown agent reports an error instead of switching
+	result = Handle("/agent nope", "read")
+	ctx = &fakeEffectContext{setErr: fmt.Errorf("unknown agent: nope")}
+	applied = result.Effect(ctx)
+	if applied.Output != "agent: unknown agent: nope" {
+		t.Fatalf("expected unknown agent output, got %q", applied.Output)
 	}
 }

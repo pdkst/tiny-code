@@ -9,7 +9,7 @@ type SubAgentTool2 struct {
 
 func (t *SubAgentTool2) Name() string { return "sub_agent" }
 func (t *SubAgentTool2) Description() string {
-	return "Delegate a task to a sub-agent that can list files and search text"
+	return "Delegate a task to a sub-agent that works in an isolated context with read-only tools (list files, read file, search text, allowlisted shell) and returns a findings report. Use it for focused investigation, e.g. locating code or gathering context"
 }
 func (t *SubAgentTool2) Parameters() ToolParams {
 	return ToolParams{

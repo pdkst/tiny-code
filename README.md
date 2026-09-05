@@ -9,6 +9,8 @@
 - 权限模式：`read` / `write` / `plan` / `bypass`，默认 `read`
 - 空输入框按 `Shift+Tab` 切换模式（`read` → `write` → `plan` → `bypass`）
 - 文件工具、shell 工具、subAgent 工具
+- Skill：自动发现 `SKILL.md` 技能（项目级 + 用户级），模型按需加载
+- MCP：连接 Model Context Protocol 服务器（stdio / streamable HTTP），发现并调用其工具、资源、提示模板
 - `Esc` 中断当前流式输出或工具执行
 - 非 TTY 环境自动回退到 line mode
 
@@ -70,6 +72,54 @@ printf '/mode write\n@write .tinycode/demo.txt|hello\ny\n/exit\n' | go run ./cmd
 - `/mode <read|write|plan|bypass>`
 - `/tools`
 - `/history`
+- `/agent [name]`
+- `/skill [name]`
+- `/mcp [server|reconnect <server>|refresh]`
+
+## Skills
+
+在项目 `.tinycode/skills/<name>/SKILL.md` 或用户 `~/.tinycode/skills/<name>/SKILL.md`
+放置技能定义（项目级同名覆盖用户级），格式：
+
+```markdown
+---
+name: pdf-export
+description: Export documents to PDF with correct page setup
+---
+Instructions the model follows when this skill matches the task...
+```
+
+- 启动时自动发现；可用技能列表会注入系统提示，模型通过 `skill` 工具按需加载全文
+- `/skill` 列出全部技能，`/skill <name>` 查看单个技能详情
+- 会话中途新增技能无需重启，下一次发现即生效
+
+## MCP
+
+MCP 服务器配置放在 `~/.tinycode/mcp.json`（用户级）和 `.tinycode/mcp.json`
+（项目级，同名覆盖），支持 `{"mcpServers": {...}}` 包裹格式或裸对象格式：
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+      "env": { "NODE_ENV": "production" },
+      "timeout_seconds": 30
+    },
+    "remote": {
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer ..." }
+    },
+    "off": { "command": "unused", "disabled": true }
+  }
+}
+```
+
+- `command` 走 stdio 传输（子进程，换行分隔 JSON-RPC）；`url` 走 streamable HTTP 传输（支持 SSE 响应与 `Mcp-Session-Id` 会话）
+- 连接失败的服务器不影响启动，状态可在 `/mcp` 查看，`/mcp reconnect <name>` 重连
+- 服务器的工具注册为 `mcp__<server>__<tool>`（保留嵌套 JSON 参数），资源与提示模板分别通过 `mcp_read_resource`、`mcp_get_prompt` 工具访问
+- 服务器侧工具列表变化后，`/mcp refresh` 重新发现并同步注册表
 
 ## 工具输入约定
 

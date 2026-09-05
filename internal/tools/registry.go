@@ -1,7 +1,12 @@
 package tools
 
+import "sync"
+
 // Registry holds all available tools and provides lookup and definition listing.
+// It is safe for concurrent use so external tool sources (MCP) can refresh
+// entries while an agentic loop reads definitions.
 type Registry struct {
+	mu    sync.RWMutex
 	tools map[string]Tool
 }
 
@@ -21,7 +26,55 @@ func (r *Registry) register(t Tool) {
 	r.tools[t.Name()] = t
 }
 
+// AddTool registers an additional tool, replacing any existing tool with the
+// same name. Used to attach skill and MCP tools after bootstrap.
+func (r *Registry) AddTool(t Tool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.register(t)
+}
+
+// SetTools atomically replaces the registrations for the given tool names,
+// adding or updating each entry. Used by MCP refresh.
+func (r *Registry) SetTools(replace []Tool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, t := range replace {
+		r.register(t)
+	}
+}
+
+// Remove drops the named tools; missing names are ignored.
+func (r *Registry) Remove(names ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, n := range names {
+		delete(r.tools, n)
+	}
+}
+
+// Without returns a copy of the registry excluding the named tools. The
+// sub-agent uses it to drop itself (no recursion) and write tools it must not
+// invoke.
+func (r *Registry) Without(names ...string) *Registry {
+	exclude := make(map[string]bool, len(names))
+	for _, n := range names {
+		exclude[n] = true
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	clone := &Registry{tools: make(map[string]Tool, len(r.tools))}
+	for name, t := range r.tools {
+		if !exclude[name] {
+			clone.tools[name] = t
+		}
+	}
+	return clone
+}
+
 func (r *Registry) All() []Tool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	result := make([]Tool, 0, len(r.tools))
 	for _, t := range r.tools {
 		result = append(result, t)
@@ -30,6 +83,8 @@ func (r *Registry) All() []Tool {
 }
 
 func (r *Registry) Get(name string) (Tool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	t, ok := r.tools[name]
 	return t, ok
 }

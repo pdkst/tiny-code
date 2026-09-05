@@ -27,6 +27,9 @@ func NewRegistry() *Registry {
 	r.Register(&NewCommand{})
 	r.Register(&RenameCommand{})
 	r.Register(&ToolsCommand{})
+	r.Register(&AgentCommand{})
+	r.Register(&SkillCommand{})
+	r.Register(&MCPCommand{})
 	return r
 }
 
@@ -61,12 +64,18 @@ func (r *Registry) Handle(input string) Result {
 	if cmd != nil {
 		return cmd.Handle(trimmed)
 	}
-	// Try prefix match for /mode <arg>, /rename <arg>
-	if strings.HasPrefix(trimmed, "/mode ") {
-		return r.commands["/mode"].Handle(trimmed)
-	}
-	if strings.HasPrefix(trimmed, "/rename ") {
-		return r.commands["/rename"].Handle(trimmed)
+	// Try prefix match for /mode <arg>, /rename <arg>, /agent <arg>,
+	// /skill <name>, /mcp <subcommand>
+	for prefix, name := range map[string]string{
+		"/mode ":   "/mode",
+		"/rename ": "/rename",
+		"/agent ":  "/agent",
+		"/skill ":  "/skill",
+		"/mcp ":    "/mcp",
+	} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return r.commands[name].Handle(trimmed)
+		}
 	}
 	return Result{Handled: true, Output: "unknown command: " + trimmed}
 }

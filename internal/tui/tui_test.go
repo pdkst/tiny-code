@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"tiny-code/internal/agent"
 	"tiny-code/internal/config"
@@ -37,9 +39,9 @@ func (s stubRunner) Continue(ctx context.Context, state *session.State, onTool f
 }
 
 type stubManager struct {
-	sessions  []session.Session
-	current   *session.Session
-	lines     []session.Line
+	sessions []session.Session
+	current  *session.Session
+	lines    []session.Line
 }
 
 func newStubManager() *stubManager {
@@ -71,7 +73,7 @@ func (m *stubManager) ClearCurrent() error {
 func (m *stubManager) ListSessions() ([]session.Session, error) {
 	return m.sessions, nil
 }
-func (m *stubManager) Current() *session.Session { return m.current }
+func (m *stubManager) Current() *session.Session    { return m.current }
 func (m *stubManager) CurrentLines() []session.Line { return m.lines }
 func (m *stubManager) UpdateMode(mode string) error {
 	m.current.Mode = mode
@@ -102,6 +104,7 @@ func (t *testApplier) ApplyWrite(path string, content string) error {
 func (t *testApplier) SetMode(string) {}
 
 type noopStore struct{}
+
 func (noopStore) Save(*session.State) error { return nil }
 
 func testConfig() *config.Config {
@@ -111,10 +114,20 @@ func testConfig() *config.Config {
 		"openai":    {Type: "openai", BaseURL: "https://api.openai.com/v1"},
 		"glm":       {Type: "openai", BaseURL: "https://open.bigmodel.cn/api/paas/v4"},
 	}
-	cfg.ProviderModels = map[string][]string{
-		"anthropic": {"claude-sonnet-4-6", "claude-opus-4-7", "claude-haiku-4-5"},
-		"openai":    {"gpt-4o", "gpt-4-turbo"},
-		"glm":       {"glm-5.3", "glm-5.3-flash"},
+	cfg.ProviderModels = map[string][]config.ModelInfo{
+		"anthropic": {
+			{ID: "claude-sonnet-4-6", DisplayName: "Claude Sonnet 4.6"},
+			{ID: "claude-opus-4-7", DisplayName: "Claude Opus 4.7"},
+			{ID: "claude-haiku-4-5", DisplayName: "Claude Haiku 4.5"},
+		},
+		"openai": {
+			{ID: "gpt-4o", DisplayName: "GPT-4o"},
+			{ID: "gpt-4-turbo", DisplayName: "GPT-4 Turbo"},
+		},
+		"glm": {
+			{ID: "glm-5.3", DisplayName: "GLM-5.3"},
+			{ID: "glm-5.3-flash", DisplayName: "GLM-5.3-Flash"},
+		},
 	}
 	return &cfg
 }
@@ -143,6 +156,37 @@ func TestSlashCompletionEscCloses(t *testing.T) {
 	next := updated.(Model)
 	if next.slashOpen {
 		t.Fatal("expected slash completion to close on esc")
+	}
+}
+
+func TestSlashCompletionEnterRunsSelectedCommand(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	model.input.SetValue("/m")
+	model.refreshSlashCompletion()
+	if !model.slashOpen {
+		t.Fatal("expected slash completion to open")
+	}
+	// Suggestions sort alphabetically: /mcp (index 0), /mode (1), /model (2).
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	next := updated.(Model)
+	if next.slashIndex != 1 {
+		t.Fatalf("expected slashIndex 1 after down arrow, got %d", next.slashIndex)
+	}
+	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyDown})
+	next = updated.(Model)
+	if next.slashIndex != 2 {
+		t.Fatalf("expected slashIndex 2 after second down arrow, got %d", next.slashIndex)
+	}
+	// Enter should run the highlighted command, not submit the raw "/m".
+	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next = updated.(Model)
+	if next.overlay != overlayModel {
+		t.Fatalf("expected model overlay to open, got overlay %v", next.overlay)
+	}
+	if next.input.Value() != "" {
+		t.Fatalf("expected input cleared after command ran, got %q", next.input.Value())
 	}
 }
 
@@ -227,5 +271,458 @@ func TestRunLineModeAppliesPendingWrite(t *testing.T) {
 	}
 	if applier.path == "" || applier.content != "updated\n" {
 		t.Fatalf("expected pending write to be applied, got path=%q content=%q", applier.path, applier.content)
+	}
+}
+func TestThinkingToggleEnterExpandsAndCollapses(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	if err := manager.AppendLine(session.Line{Type: "assistant", Content: "answer", Thinking: "step by step"}); err != nil {
+		t.Fatalf("append line: %v", err)
+	}
+	model.updateViewport()
+
+	// First Enter (empty input, viewport at bottom): expand thinking
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next := updated.(Model)
+	if !next.expandedThinking[0] {
+		t.Fatalf("expected thinking expanded after first Enter, got %v", next.expandedThinking[0])
+	}
+	// Second Enter: collapse back to the "thinking" label
+	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next = updated.(Model)
+	if next.expandedThinking[0] {
+		t.Fatalf("expected thinking collapsed after second Enter, got %v", next.expandedThinking[0])
+	}
+}
+
+func TestThinkingMouseClickToggles(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	if err := manager.AppendLine(session.Line{Type: "assistant", Content: "answer", Thinking: "step by step"}); err != nil {
+		t.Fatalf("append line: %v", err)
+	}
+	model.updateViewport()
+
+	// Locate the rendered content line that holds the thinking toggle
+	content := model.renderLines()
+	toggleLineIdx := -1
+	for i, l := range strings.Split(content, "\n") {
+		if strings.Contains(l, "thinking") {
+			toggleLineIdx = i
+			break
+		}
+	}
+	if toggleLineIdx < 0 {
+		t.Fatalf("no thinking toggle found in rendered content:\n%s", content)
+	}
+	// Body starts at row 1 (below the status bar); content starts at col 1 (right of the border)
+	y := toggleLineIdx - model.viewport.YOffset + 1
+	x := 2
+
+	// First click on the "thinking" label: expand to show content
+	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: x, Y: y})
+	next := updated.(Model)
+	if !next.expandedThinking[0] {
+		t.Fatalf("expected thinking expanded after click, got %v", next.expandedThinking[0])
+	}
+	// Click again: collapse back to the "thinking" label
+	updated, _ = next.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: x, Y: y})
+	next = updated.(Model)
+	if next.expandedThinking[0] {
+		t.Fatalf("expected thinking collapsed after second click, got %v", next.expandedThinking[0])
+	}
+}
+
+func TestThinkingMouseClickDuringStreaming(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
+	// Simulate an in-flight response with streaming thinking
+	model.busy = true
+	model.currentResponse = "answer"
+	model.thinkingContent = "step by step"
+	model.updateViewport()
+
+	content := model.renderLines()
+	toggleLineIdx := -1
+	for i, l := range strings.Split(content, "\n") {
+		if strings.Contains(l, "thinking") {
+			toggleLineIdx = i
+			break
+		}
+	}
+	if toggleLineIdx < 0 {
+		t.Fatalf("no streaming thinking toggle found in rendered content:\n%s", content)
+	}
+	y := toggleLineIdx - model.viewport.YOffset + 1
+
+	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
+	next := updated.(Model)
+	if !next.expandedThinking[-1] {
+		t.Fatalf("expected streaming thinking expanded after click, got %v", next.expandedThinking[-1])
+	}
+}
+
+func TestMouseClickOutsideViewportIgnored(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	if err := manager.AppendLine(session.Line{Type: "assistant", Content: "answer", Thinking: "step by step"}); err != nil {
+		t.Fatalf("append line: %v", err)
+	}
+	model.updateViewport()
+
+	// Click on the status bar (row 0): must not toggle
+	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: 0})
+	next := updated.(Model)
+	if next.expandedThinking[0] {
+		t.Fatal("click on status bar must not toggle thinking")
+	}
+	// Click on a non-toggle content row (the assistant message row at content
+	// line 1 — the thinking toggle sits above it at content line 0): must not toggle
+	y := 2 // body row 2 = viewport content line 1 (assistant message)
+	updated, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
+	next = updated.(Model)
+	if next.expandedThinking[0] {
+		t.Fatal("click on a non-toggle row must not toggle thinking")
+	}
+	// Release (not a press) must not toggle either
+	updated, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft, X: 2, Y: y + 1})
+	next = updated.(Model)
+	if next.expandedThinking[0] {
+		t.Fatal("mouse release must not toggle thinking")
+	}
+}
+
+// TestThinkingStreamsVisiblyDuringThinkingPhase verifies thinking text is
+// rendered (auto-expanded) while it streams, before any answer text arrives —
+// previously the streaming block was gated on currentResponse being non-empty,
+// so thinking content was invisible during the whole thinking phase.
+func TestThinkingStreamsVisiblyDuringThinkingPhase(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
+	model.busy = true
+
+	updated, _ := model.Update(outputMsg("\x00thinking:step by step "))
+	updated, _ = updated.Update(outputMsg("\x00thinking:carefully"))
+	next := updated.(Model)
+	if !next.expandedThinking[-1] {
+		t.Fatal("streaming thinking must auto-expand while streaming")
+	}
+	// Let the render tick reveal the buffered thinking text.
+	for i := 0; i < 50 && next.thinkingTypewriterPos < len(next.thinkingContent); i++ {
+		updated, _ = next.Update(renderTickMsg(time.Now()))
+		next = updated.(Model)
+	}
+	content := next.renderLines()
+	if !strings.Contains(content, "step by step carefully") {
+		t.Fatalf("thinking content must be visible while streaming:\n%s", content)
+	}
+}
+
+// TestAnswerStartAutoCollapsesThinking verifies the thinking block collapses
+// back to its toggle once answer text starts arriving.
+func TestAnswerStartAutoCollapsesThinking(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
+	model.busy = true
+	updated, _ := model.Update(outputMsg("\x00thinking:step by step"))
+	updated, _ = updated.Update(outputMsg("hello "))
+	updated, _ = updated.Update(outputMsg("world"))
+	next := updated.(Model)
+	if next.expandedThinking[-1] {
+		t.Fatal("thinking must auto-collapse when the answer starts")
+	}
+	if !strings.Contains(next.renderLines(), "▸ thinking") {
+		t.Fatal("collapsed thinking toggle must still be rendered")
+	}
+}
+
+// TestManualToggleSurvivesAnswerStart verifies a user-initiated toggle wins
+// over the auto expand/collapse behavior.
+func TestManualToggleSurvivesAnswerStart(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
+	model.busy = true
+	updated, _ := model.Update(outputMsg("\x00thinking:step by step"))
+	// User collapses it manually while streaming (Enter with empty input).
+	updated, _ = updated.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next := updated.(Model)
+	if next.expandedThinking[-1] {
+		t.Fatal("manual Enter toggle should collapse streaming thinking")
+	}
+	if !next.thinkingTouched {
+		t.Fatal("manual toggle must set thinkingTouched")
+	}
+	// Answer starts: auto-collapse must not fight the user's choice.
+	updated, _ = next.Update(outputMsg("the answer"))
+	final := updated.(Model)
+	if final.expandedThinking[-1] {
+		t.Fatal("auto-collapse must not override a manual toggle")
+	}
+}
+
+// TestClickToggleWithWideLineAbove is the regression test for click mapping:
+// the viewport soft-wraps content lines wider than its width into multiple
+// rows, so toggle rows must be counted with wrapping, not raw newlines.
+func TestClickToggleWithWideLineAbove(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	wide := strings.Repeat("很宽的一行", 40) // ~320 display cells > viewport width 80
+	if err := manager.AppendLine(session.Line{Type: "user", Content: wide}); err != nil {
+		t.Fatalf("append line: %v", err)
+	}
+	if err := manager.AppendLine(session.Line{Type: "assistant", Content: "answer", Thinking: "step by step"}); err != nil {
+		t.Fatalf("append line: %v", err)
+	}
+	model.updateViewport()
+
+	// Reproduce the viewport's own wrapping to find the row the toggle lands on.
+	content := model.renderLines()
+	vw := model.viewport.Width
+	wrapped := lipgloss.NewStyle().Width(vw).MaxWidth(vw).Render(content)
+	toggleRow := -1
+	for i, l := range strings.Split(wrapped, "\n") {
+		if strings.Contains(l, "thinking") {
+			toggleRow = i
+			break
+		}
+	}
+	if toggleRow < 0 {
+		t.Fatalf("no thinking toggle found:\n%s", wrapped)
+	}
+	y := toggleRow - model.viewport.YOffset + 1
+	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
+	next := updated.(Model)
+	if !next.expandedThinking[1] {
+		t.Fatalf("click must toggle thinking even with a wide line above (toggle row %d)", toggleRow)
+	}
+}
+
+// TestRenderTickRevealsTypewriter verifies the render tick keeps rescheduling
+// while busy and progressively reveals both the answer and thinking text.
+func TestRenderTickRevealsTypewriter(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
+	model.busy = true
+	answer := strings.Repeat("answer ", 80)
+	updated, _ := model.Update(outputMsg("\x00thinking:thought "))
+	updated, _ = updated.Update(outputMsg(answer))
+	m := updated.(Model)
+	if m.typewriterPos >= len(answer) {
+		t.Fatal("typewriter must start behind the buffered text")
+	}
+	for i := 0; i < 100 && (m.typewriterPos < len(answer) || m.thinkingTypewriterPos < len("thought ")); i++ {
+		updated, cmd := m.Update(renderTickMsg(time.Now()))
+		if cmd == nil {
+			t.Fatal("render tick must reschedule itself while busy")
+		}
+		m = updated.(Model)
+	}
+	if m.typewriterPos != len(answer) || m.thinkingTypewriterPos != len("thought ") {
+		t.Fatalf("typewriter must catch up: text %d/%d thinking %d/%d",
+			m.typewriterPos, len(answer), m.thinkingTypewriterPos, len("thought "))
+	}
+	// Once idle the tick stops rescheduling.
+	m.busy = false
+	_, cmd := m.Update(renderTickMsg(time.Now()))
+	if cmd != nil {
+		t.Fatal("render tick must stop when not busy")
+	}
+}
+
+// TestToolCallResetsStreamingState verifies the streaming state is cleared
+// after a tool call, so the next segment types out from scratch instead of
+// inheriting the previous typewriter offset.
+func TestToolCallResetsStreamingState(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	model.busy = true
+	updated, _ := model.Update(outputMsg("\x00thinking:plan it"))
+	updated, _ = updated.Update(outputMsg("let me check"))
+	// Advance the tick once so the typewriter offsets move off zero.
+	updated, _ = updated.Update(renderTickMsg(time.Now()))
+	m := updated.(Model)
+	if m.typewriterPos == 0 || m.thinkingTypewriterPos == 0 {
+		t.Fatalf("precondition: tick should advance typewriter offsets, got text=%d thinking=%d", m.typewriterPos, m.thinkingTypewriterPos)
+	}
+	updated, _ = m.Update(toolMsg{call: agent.ToolCall{Name: "read_file", Output: "data"}})
+	next := updated.(Model)
+	if next.typewriterPos != 0 || next.thinkingTypewriterPos != 0 {
+		t.Fatalf("streaming state must reset after a tool call, got text=%d thinking=%d", next.typewriterPos, next.thinkingTypewriterPos)
+	}
+	if next.thinkingContent != "" || next.currentResponse != "" {
+		t.Fatalf("streaming buffers must be flushed into history, got %q / %q", next.thinkingContent, next.currentResponse)
+	}
+	if next.thinkingTouched || next.expandedThinking[-1] {
+		t.Fatal("streaming thinking state must be cleared after a tool call")
+	}
+}
+
+// TestInterruptFinalizesPartialResponse verifies Esc persists whatever already
+// streamed instead of leaving a frozen partial streaming block.
+func TestInterruptFinalizesPartialResponse(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	model.busy = true
+	model.cancel = func() {}
+	updated, _ := model.Update(outputMsg("partial answer"))
+	updated, _ = updated.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	next := updated.(Model)
+	if next.currentResponse != "" {
+		t.Fatalf("streaming buffer must be finalized on interrupt, got %q", next.currentResponse)
+	}
+	found := false
+	for _, l := range manager.lines {
+		if l.Type == "assistant" && l.Content == "partial answer" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("partial answer must be persisted to history, lines=%+v", manager.lines)
+	}
+}
+
+// TestThinkingRendersAboveAnswer verifies thinking is shown above (before) the
+// assistant answer, matching the order in which thinking is produced.
+func TestThinkingRendersAboveAnswer(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
+	if err := model.manager.(*stubManager).AppendLine(session.Line{Type: "assistant", Content: "the answer", Thinking: "the thinking"}); err != nil {
+		t.Fatalf("append line: %v", err)
+	}
+	model.updateViewport()
+
+	toggleIdx := -1
+	answerIdx := -1
+	for i, l := range strings.Split(model.renderLines(), "\n") {
+		if strings.Contains(l, "thinking") && toggleIdx < 0 {
+			toggleIdx = i
+		}
+		// ANSI escape sequences render words separately; match a plain token.
+		if strings.Contains(l, "answer") && answerIdx < 0 {
+			answerIdx = i
+		}
+	}
+	if toggleIdx < 0 || answerIdx < 0 {
+		t.Fatalf("missing thinking/answer:\n%s", model.renderLines())
+	}
+	if toggleIdx >= answerIdx {
+		t.Fatalf("thinking (line %d) must appear above answer (line %d):\n%s", toggleIdx, answerIdx, model.renderLines())
+	}
+}
+
+// TestThinkingCollapseWithMultilineExpansion guards against a line-number
+// shift: when a thinking block above is expanded to multiple lines, clicking a
+// later toggle must still resolve to that toggle's own line (not one offset by
+// the expanded rows). This is the collapse bug the cumulative line counter fixes.
+func TestThinkingCollapseWithMultilineExpansion(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	// Two assistant messages, each with multiline thinking.
+	multi := "line1\nline2\nline3"
+	_ = manager.AppendLine(session.Line{Type: "assistant", Content: "answer one", Thinking: multi})
+	_ = manager.AppendLine(session.Line{Type: "assistant", Content: "answer two", Thinking: multi})
+	model.updateViewport()
+
+	// Expand BOTH thinking blocks.
+	model.expandedThinking[0] = true
+	model.expandedThinking[1] = true
+	content := model.renderLines()
+
+	// Locate the SECOND thinking toggle in the rendered content and click it.
+	lines := strings.Split(content, "\n")
+	secondToggle := -1
+	count := 0
+	for i, l := range lines {
+		if strings.Contains(l, "thinking") {
+			count++
+			if count == 2 {
+				secondToggle = i
+				break
+			}
+		}
+	}
+	if secondToggle < 0 {
+		t.Fatalf("no second thinking toggle found:\n%s", content)
+	}
+	y := secondToggle - model.viewport.YOffset + 1
+	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
+	next := updated.(Model)
+	if next.expandedThinking[1] {
+		t.Fatalf("click on second toggle (content line %d) must collapse thinking #1, got expandedThinking=%v", secondToggle, next.expandedThinking)
+	}
+	// First block must remain expanded.
+	if !next.expandedThinking[0] {
+		t.Fatalf("first thinking block should stay expanded, got %v", next.expandedThinking)
+	}
+}
+
+func TestModelSelectLabel(t *testing.T) {
+	info := config.ModelInfo{ID: "claude-sonnet-5", DisplayName: "Claude Sonnet 5", Thinking: true, Vision: true}
+	if got := modelSelectLabel(info); got != "Claude Sonnet 5 (claude-sonnet-5) [thinking, vision]" {
+		t.Fatalf("unexpected label: %q", got)
+	}
+	// Missing display name falls back to the ID; no caps means no bracket suffix.
+	if got := modelSelectLabel(config.ModelInfo{ID: "gpt-x"}); got != "gpt-x (gpt-x)" {
+		t.Fatalf("unexpected label: %q", got)
+	}
+}
+
+func TestAgentCommandOpensOverlay(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
+
+	model.input.SetValue("/agent")
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next := updated.(Model)
+	if next.overlay != overlayAgent {
+		t.Fatalf("expected overlayAgent, got %v", next.overlay)
+	}
+	view := next.View()
+	if !strings.Contains(view, "Select agent") {
+		t.Fatalf("expected view to contain 'Select agent', got:\n%s", view)
+	}
+	if !strings.Contains(view, "default") {
+		t.Fatalf("expected default agent in view, got:\n%s", view)
+	}
+}
+
+func TestAgentOverlayEnterSwitchesPersona(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	cfg := testConfig()
+	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, cfg)
+
+	// Open the overlay and move to "reviewer" (index 2 in defaultAgents)
+	model.OpenOverlay("agent")
+	for i := 0; i < 2; i++ {
+		updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyDown})
+		model = updated.(Model)
+	}
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next := updated.(Model)
+	if next.overlay != overlayNone {
+		t.Fatalf("expected overlay closed after Enter, got %v", next.overlay)
+	}
+	if cfg.Agent.Name != "reviewer" {
+		t.Fatalf("expected cfg agent switched to reviewer, got %q", cfg.Agent.Name)
+	}
+	// The switch is announced and the status bar shows the active persona
+	found := false
+	for _, line := range next.manager.CurrentLines() {
+		if line.Type == "system" && strings.Contains(line.Content, "reviewer") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("expected a system line announcing the agent switch")
+	}
+	if !strings.Contains(next.status, "agent=reviewer") {
+		t.Fatalf("expected status to show agent=reviewer, got %q", next.status)
 	}
 }

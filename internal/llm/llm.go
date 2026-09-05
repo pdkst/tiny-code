@@ -132,7 +132,11 @@ func (d *DynamicClient) Stream(ctx context.Context, req Request, handler func(Ev
 }
 
 func NewClient(cfg *config.Config) (Client, error) {
-	httpClient := &http.Client{Timeout: time.Duration(cfg.Shell.TimeoutSeconds) * time.Second}
+	timeout := cfg.API.TimeoutSeconds
+	if timeout <= 0 {
+		timeout = 300
+	}
+	httpClient := &http.Client{Timeout: time.Duration(timeout) * time.Second}
 	return &DynamicClient{cfg: cfg, httpClient: httpClient}, nil
 }
 

@@ -22,3 +22,18 @@ func Commands() []CommandDef {
 func ApplySuggestion(input string, suggestion Suggestion) string {
 	return defaultRegistry.ApplySuggestion(input, suggestion)
 }
+
+// SetSkillProvider attaches the live skill listing to the /skill command.
+// Call once at bootstrap; passing nil leaves the command unconfigured.
+func SetSkillProvider(p SkillProvider) {
+	if cmd, ok := defaultRegistry.commands["/skill"].(*SkillCommand); ok {
+		cmd.Provider = p
+	}
+}
+
+// SetMCPProvider attaches the MCP runtime state to the /mcp command.
+func SetMCPProvider(p MCPProvider) {
+	if cmd, ok := defaultRegistry.commands["/mcp"].(*MCPCommand); ok {
+		cmd.Provider = p
+	}
+}

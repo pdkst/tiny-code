@@ -9,6 +9,7 @@ const (
 	ActionShowModes
 	ActionShowModelList
 	ActionShowProviders
+	ActionShowAgents
 )
 
 // EffectContext provides methods for commands to interact with TUI.
@@ -25,6 +26,9 @@ type EffectContext interface {
 	RenameSession(name string) error
 	ListSessions() ([]SessionInfo, error)
 	SwitchSession(id string) error
+
+	// Agent persona
+	SetAgent(name string) error
 
 	// UI operations
 	OpenOverlay(name string)

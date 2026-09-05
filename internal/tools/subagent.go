@@ -13,6 +13,11 @@ type SubAgentResult struct {
 
 type SubAgentTool struct {
 	files *FileTool
+	// Delegate runs the task in an isolated agent loop and returns the
+	// sub-agent's final report. The agent package wires it per run when an LLM
+	// client is available; when nil, Run falls back to the lightweight
+	// in-process helpers below so manual @subagent still works without a model.
+	Delegate func(ctx context.Context, task string) (string, error)
 }
 
 func NewSubAgentTool(files *FileTool) *SubAgentTool {
@@ -20,6 +25,13 @@ func NewSubAgentTool(files *FileTool) *SubAgentTool {
 }
 
 func (t *SubAgentTool) Run(ctx context.Context, task string) (*SubAgentResult, error) {
+	if t.Delegate != nil {
+		summary, err := t.Delegate(ctx, task)
+		if err != nil {
+			return nil, err
+		}
+		return &SubAgentResult{Status: "completed", Summary: summary}, nil
+	}
 	lower := strings.ToLower(task)
 	if strings.Contains(lower, "list") || strings.Contains(lower, "文件") {
 		files, err := t.files.ListFiles(t.files.checker.Workspace)

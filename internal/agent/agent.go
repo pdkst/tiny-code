@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"tiny-code/internal/config"
 	"tiny-code/internal/llm"
 	"tiny-code/internal/logger"
 	"tiny-code/internal/session"
@@ -20,10 +21,24 @@ type Dependencies struct {
 	SubAgent *tools.SubAgentTool
 	Registry *tools.Registry
 	Logger   *logger.Logger
+	// SystemPrompt returns the active agent persona's prompt. Re-evaluated per
+	// round so /agent switching takes effect without restarting; when nil (or
+	// empty) the built-in default persona is used.
+	SystemPrompt func() string
+	// Generation parameters resolved from config; fall back to sane defaults
+	// when unset so the agent still works in tests and minimal assemblies.
+	MaxTokens   int
+	Temperature float64
 }
+
+// SubAgentSystemPrompt frames delegated work: investigate read-only, report back.
+const SubAgentSystemPrompt = "You are a sub-agent given one focused task by the main agent. Investigate it using the read-only tools (list files, read file, search text, allowlisted shell commands) and finish with a concise report that directly answers the task. You cannot write or edit files — report your findings so the main agent can act on them."
 
 type Agent struct {
 	deps Dependencies
+	// systemPrompt is the fallback persona prompt, replaced per round by
+	// deps.SystemPrompt() when one is wired.
+	systemPrompt string
 }
 
 type ToolCall struct {
@@ -36,7 +51,13 @@ type ToolCall struct {
 }
 
 func New(deps Dependencies) *Agent {
-	return &Agent{deps: deps}
+	if deps.MaxTokens <= 0 {
+		deps.MaxTokens = 8192
+	}
+	if deps.Temperature <= 0 {
+		deps.Temperature = 0.2
+	}
+	return &Agent{deps: deps, systemPrompt: config.DefaultSystemPrompt}
 }
 
 func (a *Agent) Run(ctx context.Context, state *session.State, input string, onTool func(ToolCall), emit func(string) error) error {
@@ -61,6 +82,14 @@ func (a *Agent) Continue(ctx context.Context, state *session.State, onTool func(
 }
 
 func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool func(ToolCall), emit func(string) error) error {
+	// Bind sub-agent delegation to this run so delegated tasks inherit the
+	// session's model. Runs are serialized (TUI busy flag / line mode), so the
+	// shared SubAgentTool never sees concurrent bindings.
+	if a.deps.SubAgent != nil {
+		a.deps.SubAgent.Delegate = func(taskCtx context.Context, task string) (string, error) {
+			return a.runSubAgent(taskCtx, state, task)
+		}
+	}
 	// Build tool definitions from Registry
 	toolDefs := a.buildToolDefs()
 
@@ -69,19 +98,25 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 	for round := 0; round < maxRounds; round++ {
 		var textBuilder strings.Builder
 		var thinkingBuilder strings.Builder
+		prompt := a.systemPrompt
+		if a.deps.SystemPrompt != nil {
+			if custom := a.deps.SystemPrompt(); strings.TrimSpace(custom) != "" {
+				prompt = custom
+			}
+		}
 		request := llm.Request{
-			SystemPrompt: "You are tiny-code, a local coding assistant. You have tools available to read files, write files, edit files, list directories, search text, run shell commands, and delegate tasks to sub-agents. Use these tools when needed to complete the user's request.",
+			SystemPrompt: prompt,
 			Model:        state.Model,
-			MaxTokens:    4096,
-			Temperature:  0.2,
+			MaxTokens:    a.deps.MaxTokens,
+			Temperature:  a.deps.Temperature,
 			Messages:     toLLMMessages(state.Messages),
 			Tools:        toolDefs,
 		}
 		start := time.Now()
-resp, err := a.deps.Client.Stream(ctx, request, func(event llm.Event) error {
+		resp, err := a.deps.Client.Stream(ctx, request, func(event llm.Event) error {
 			if event.Thinking != "" {
 				thinkingBuilder.WriteString(event.Thinking)
-				if err := emit("\x00thinking:"+event.Thinking); err != nil {
+				if err := emit("\x00thinking:" + event.Thinking); err != nil {
 					return err
 				}
 			}
@@ -162,6 +197,41 @@ resp, err := a.deps.Client.Stream(ctx, request, func(event llm.Event) error {
 	// Exhausted rounds
 	state.Append("assistant", "Reached maximum tool call rounds.")
 	return nil
+}
+
+// runSubAgent executes a delegated task in an isolated agent loop: its own
+// message history, a read-only toolset (no sub_agent recursion, no writes) and
+// a sub-agent system prompt. The final assistant message is returned as the
+// report the parent sees as the tool result.
+func (a *Agent) runSubAgent(ctx context.Context, parent *session.State, task string) (string, error) {
+	if a.deps.Client == nil {
+		return "", fmt.Errorf("llm client not available")
+	}
+	if a.deps.Registry == nil {
+		return "", fmt.Errorf("tool registry not available")
+	}
+	sub := &Agent{
+		deps: Dependencies{
+			Client:      a.deps.Client,
+			Registry:    a.deps.Registry.Without("sub_agent", "write_file", "edit_file"),
+			Logger:      a.deps.Logger,
+			MaxTokens:   a.deps.MaxTokens,
+			Temperature: a.deps.Temperature,
+		},
+		systemPrompt: SubAgentSystemPrompt,
+	}
+	state := session.NewState("read", parent.Model, parent.Workspace)
+	state.Append("user", task)
+	if err := sub.runAgenticLoop(ctx, state, nil, func(string) error { return nil }); err != nil {
+		return "", err
+	}
+	for i := len(state.Messages) - 1; i >= 0; i-- {
+		msg := state.Messages[i]
+		if msg.Role == "assistant" && strings.TrimSpace(msg.Content) != "" {
+			return msg.Content, nil
+		}
+	}
+	return "sub-agent finished without a report", nil
 }
 
 func (a *Agent) tryTool(ctx context.Context, input string, onTool func(ToolCall), emit func(string) error) (bool, error) {
@@ -334,6 +404,20 @@ func (a *Agent) executeToolCall(ctx context.Context, tc llm.ToolCallEvent, onToo
 	}
 
 	start := time.Now()
+
+	// Tools backed by external sources (MCP) need nested JSON preserved; the
+	// flat map conversion above would destroy objects and arrays.
+	if raw, ok := tool.(tools.RawInputTool); ok {
+		result, err := raw.ExecuteRaw(ctx, tc.Input)
+		duration := time.Since(start)
+		succeeded := err == nil && !result.Failed
+		if onTool != nil {
+			onTool(ToolCall{Name: tc.Name, Input: tc.Input, Output: result.Output, Duration: duration, Succeeded: succeeded, Pending: result.Pending})
+		}
+		a.deps.Logger.Infof("tool=%s success=%t duration=%s", tc.Name, succeeded, duration)
+		return result.Output, result.Pending, nil
+	}
+
 	result, err := tool.Execute(ctx, input)
 	duration := time.Since(start)
 

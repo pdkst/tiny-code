@@ -31,7 +31,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	defer runtime.Close()
 	if err := tui.Run(context.Background(), runtime.Agent, runtime.Manager, runtime.Store, runtime.Files, runtime.Session, runtime.Config); err != nil {
+		runtime.Close() // os.Exit skips deferred calls
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
