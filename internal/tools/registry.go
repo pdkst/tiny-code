@@ -10,15 +10,21 @@ type Registry struct {
 	tools map[string]Tool
 }
 
-func NewRegistry(files *FileTool, shell *ShellTool, sub *SubAgentTool) *Registry {
+func NewRegistry(files *FileTool, shell *ShellTool, sub *SubAgentTool, todos *TodoStore) *Registry {
 	r := &Registry{tools: map[string]Tool{}}
 	r.register(&ListFilesTool{files: files})
-	r.register(&SearchTextTool{files: files})
+	r.register(&GrepTool{files: files})
+	r.register(&GlobTool{files: files})
 	r.register(&ReadFileTool{files: files})
 	r.register(&WriteFileTool{files: files})
 	r.register(&EditFileTool{files: files})
+	r.register(&MkdirTool{files: files})
+	r.register(&MoveTool{files: files})
+	r.register(&DeleteTool{files: files})
 	r.register(&RunShellTool{shell: shell})
 	r.register(&SubAgentTool2{sub: sub})
+	r.register(&TodoWriteTool{store: todos})
+	r.register(&WebFetchTool{})
 	return r
 }
 

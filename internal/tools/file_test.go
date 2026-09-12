@@ -44,7 +44,7 @@ func TestPreviewEditBuildsUpdatedContent(t *testing.T) {
 	if err := tool.ApplyWrite(path, "hello world\n"); err != nil {
 		t.Fatalf("seed write failed: %v", err)
 	}
-	preview, updated, err := tool.PreviewEdit(path, "world", "tiny-code")
+	preview, updated, err := tool.PreviewEdit(path, "world", "tiny-code", false)
 	if err != nil {
 		t.Fatalf("PreviewEdit returned error: %v", err)
 	}

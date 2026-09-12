@@ -3,8 +3,28 @@ package session
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestLinesToMessagesCompactResetsContext(t *testing.T) {
+	lines := []Line{
+		{Type: "user", Content: "first request"},
+		{Type: "assistant", Content: "first answer"},
+		{Type: "compact", Content: "summary of the earlier talk"},
+		{Type: "user", Content: "follow-up"},
+	}
+	msgs := LinesToMessages(lines)
+	if len(msgs) != 2 {
+		t.Fatalf("messages = %d, want 2 (summary + follow-up), got %+v", len(msgs), msgs)
+	}
+	if msgs[0].Role != "user" || !strings.Contains(msgs[0].Content, "summary of the earlier talk") {
+		t.Fatalf("first message should be the compaction summary, got %+v", msgs[0])
+	}
+	if msgs[1].Content != "follow-up" {
+		t.Fatalf("second message = %+v", msgs[1])
+	}
+}
 
 func TestManagerNewSessionNotPersistedUntilContent(t *testing.T) {
 	root := t.TempDir()

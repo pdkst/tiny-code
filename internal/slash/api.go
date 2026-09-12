@@ -37,3 +37,14 @@ func SetMCPProvider(p MCPProvider) {
 		cmd.Provider = p
 	}
 }
+
+// workspaceProvider returns the current workspace root for commands that need
+// filesystem context in Handle (which runs before any EffectContext exists).
+var workspaceProvider = func() string { return "" }
+
+// SetWorkspaceProvider wires the workspace-root accessor used by /memory.
+func SetWorkspaceProvider(fn func() string) {
+	if fn != nil {
+		workspaceProvider = fn
+	}
+}

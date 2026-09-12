@@ -41,7 +41,7 @@ func (t *SubAgentTool) Run(ctx context.Context, task string) (*SubAgentResult, e
 		return &SubAgentResult{Status: "completed", Summary: fmt.Sprintf("subAgent listed %d entries", len(files))}, nil
 	}
 	if strings.Contains(lower, "search") || strings.Contains(lower, "查找") {
-		results, err := t.files.SearchText(ctx, t.files.checker.Workspace, "package", "", false)
+		results, err := t.files.Grep(ctx, t.files.checker.Workspace, "package", "*.go", GrepOptions{})
 		if err != nil {
 			return nil, err
 		}

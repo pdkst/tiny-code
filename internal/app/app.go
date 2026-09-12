@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"tiny-code/internal/agent"
+	"tiny-code/internal/agentsmd"
 	"tiny-code/internal/config"
 	"tiny-code/internal/llm"
 	"tiny-code/internal/logger"
@@ -56,7 +57,8 @@ func Bootstrap(ctx context.Context, configPath string, overrides config.Override
 	files := tools.NewFileTool(checker)
 	shell := tools.NewShellTool(checker, cfg.Shell.TimeoutSeconds)
 	subAgent := tools.NewSubAgentTool(files)
-	registry := tools.NewRegistry(files, shell, subAgent)
+	todos := &tools.TodoStore{}
+	registry := tools.NewRegistry(files, shell, subAgent, todos)
 	client, err := llm.NewClient(cfg)
 	if err != nil {
 		return nil, err
@@ -76,6 +78,7 @@ func Bootstrap(ctx context.Context, configPath string, overrides config.Override
 	mcpManager.Start(ctx)
 	syncMCPTools(registry, mcpManager)
 	wireSlashProviders(cfg, mcpManager, registry, skills)
+	slash.SetWorkspaceProvider(func() string { return cfg.Workspace.Root })
 
 	currentModel := cfg.CurrentModel()
 	ag := agent.New(agent.Dependencies{
@@ -87,6 +90,11 @@ func Bootstrap(ctx context.Context, configPath string, overrides config.Override
 		Logger:   logr,
 		SystemPrompt: func() string {
 			prompt := cfg.AgentPrompt()
+			// Workspace instructions (AGENTS.md) are re-read per round so
+			// edits and /init take effect without a restart.
+			if section := agentsmd.Section(cfg.Workspace.Root); section != "" {
+				prompt = prompt + "\n\n" + section
+			}
 			if section := skill.PromptSection(skills()); section != "" {
 				prompt = prompt + "\n\n" + section
 			}

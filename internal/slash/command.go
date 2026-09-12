@@ -10,6 +10,16 @@ const (
 	ActionShowModelList
 	ActionShowProviders
 	ActionShowAgents
+	ActionToggleMouse
+	// ActionSubmitPrompt makes the host run Result.Data through the agent as
+	// if the user had typed it (/init).
+	ActionSubmitPrompt
+	// ActionCompact makes the host summarize and truncate the conversation
+	// via Runner.Compact (/compact).
+	ActionCompact
+	// ActionEditMemory makes the TUI open Result.Data in $EDITOR
+	// (/memory open); line mode ignores it.
+	ActionEditMemory
 )
 
 // EffectContext provides methods for commands to interact with TUI.

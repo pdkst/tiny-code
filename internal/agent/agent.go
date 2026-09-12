@@ -32,7 +32,20 @@ type Dependencies struct {
 }
 
 // SubAgentSystemPrompt frames delegated work: investigate read-only, report back.
-const SubAgentSystemPrompt = "You are a sub-agent given one focused task by the main agent. Investigate it using the read-only tools (list files, read file, search text, allowlisted shell commands) and finish with a concise report that directly answers the task. You cannot write or edit files — report your findings so the main agent can act on them."
+const SubAgentSystemPrompt = "You are a sub-agent given one focused task by the main agent. Investigate it using the read-only tools (list_files, read_file, grep, glob, allowlisted shell commands) and finish with a concise report that directly answers the task. You cannot write or edit files — report your findings so the main agent can act on them."
+
+// compactSystemPrompt and compactInstruction drive /compact: the whole
+// conversation is replayed to the model without tools and replaced by the
+// resulting summary.
+const compactSystemPrompt = "You are a conversation compaction assistant. Summarize the conversation you are given so a coding assistant can continue the work with no other context."
+
+const compactInstruction = `Summarize the conversation above. Include:
+1. The user's overall request and any clarifications or constraints they stated.
+2. What has been done so far: files created/modified/deleted, commands run, key results found.
+3. Current state: what was just happening and what remains to be done.
+4. Important file paths, decisions, and any errors hit and how they were resolved.
+
+Be factual and concise; keep file paths, commands and identifiers verbatim.`
 
 type Agent struct {
 	deps Dependencies
@@ -48,7 +61,33 @@ type ToolCall struct {
 	Duration  time.Duration
 	Succeeded bool
 	Pending   *tools.PendingWrite
+	// SubAgentID links a sub_agent tool call to its replay pane in the TUI.
+	SubAgentID string
 }
+
+// SubAgentEvent is a streamed progress event from a delegated sub-agent run,
+// tunneled to the TUI through the emit channel with a "\x00subagent:" prefix.
+type SubAgentEvent struct {
+	ID         string `json:"id"`
+	Kind       string `json:"kind"` // start | thinking | text | tool | error | done
+	Task       string `json:"task,omitempty"`
+	Text       string `json:"text,omitempty"`
+	ToolName   string `json:"toolName,omitempty"`
+	ToolInput  string `json:"toolInput,omitempty"`
+	ToolOutput string `json:"toolOutput,omitempty"`
+	Failed     bool   `json:"failed,omitempty"`
+}
+
+// subAgentEventPrefix marks emit chunks that carry a sub-agent progress event.
+const subAgentEventPrefix = "\x00subagent:"
+
+// toolTimeout bounds a single tool execution so a hung tool (shell children
+// holding pipes, a stuck MCP server) can never stall the whole run; sub-agent
+// delegations run longer because they contain a whole agentic loop.
+const (
+	toolTimeout         = 3 * time.Minute
+	subAgentToolTimeout = 10 * time.Minute
+)
 
 func New(deps Dependencies) *Agent {
 	if deps.MaxTokens <= 0 {
@@ -81,14 +120,79 @@ func (a *Agent) Continue(ctx context.Context, state *session.State, onTool func(
 	return a.runAgenticLoop(ctx, state, onTool, emit)
 }
 
+// Compact replaces the conversation with a single summary message produced by
+// the model, freeing context for new turns. The summary is also returned for
+// display. The system prompt is a dedicated compaction persona — agent
+// personas and workspace instructions are irrelevant to summarization.
+func (a *Agent) Compact(ctx context.Context, state *session.State) (string, error) {
+	if a.deps.Client == nil {
+		return "", fmt.Errorf("llm client not available")
+	}
+	if len(state.Messages) == 0 {
+		return "", fmt.Errorf("nothing to compact: the conversation is empty")
+	}
+	messages := toLLMMessages(state.Messages)
+	messages = append(messages, llm.TextMessage("user", compactInstruction))
+	resp, err := a.deps.Client.Stream(ctx, llm.Request{
+		SystemPrompt: compactSystemPrompt,
+		Model:        state.Model,
+		MaxTokens:    a.deps.MaxTokens,
+		Temperature:  a.deps.Temperature,
+		Messages:     messages,
+	}, func(llm.Event) error { return nil })
+	if err != nil {
+		return "", err
+	}
+	summary := ""
+	if resp != nil {
+		summary = strings.TrimSpace(resp.TextContent)
+	}
+	if summary == "" {
+		return "", fmt.Errorf("compaction produced an empty summary")
+	}
+	state.Messages = []session.Message{{
+		Role:      "user",
+		Content:   "This conversation was compacted. Summary of everything before this point:\n\n" + summary,
+		CreatedAt: time.Now(),
+	}}
+	state.UpdatedAt = time.Now()
+	return summary, nil
+}
+
 func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool func(ToolCall), emit func(string) error) error {
 	// Bind sub-agent delegation to this run so delegated tasks inherit the
 	// session's model. Runs are serialized (TUI busy flag / line mode), so the
 	// shared SubAgentTool never sees concurrent bindings.
+	var curSubID string
+	var subSeq int
 	if a.deps.SubAgent != nil {
 		a.deps.SubAgent.Delegate = func(taskCtx context.Context, task string) (string, error) {
-			return a.runSubAgent(taskCtx, state, task)
+			subSeq++
+			id := fmt.Sprintf("sub-%d-%d", time.Now().UnixNano(), subSeq)
+			curSubID = id
+			emitEvent := func(ev SubAgentEvent) error {
+				ev.ID = id
+				data, err := json.Marshal(ev)
+				if err != nil {
+					return nil
+				}
+				return emit(subAgentEventPrefix + string(data))
+			}
+			return a.runSubAgent(taskCtx, state, task, emitEvent)
 		}
+	}
+	// Tag sub_agent tool calls with the pane id the Delegate generated so the
+	// TUI can link the main-view tool line to the sub-agent replay.
+	realOnTool := onTool
+	if realOnTool == nil {
+		realOnTool = func(ToolCall) {}
+	}
+	hookedOnTool := func(call ToolCall) {
+		if call.Name == "sub_agent" && curSubID != "" {
+			call.SubAgentID = curSubID
+		}
+		curSubID = ""
+		realOnTool(call)
 	}
 	// Build tool definitions from Registry
 	toolDefs := a.buildToolDefs()
@@ -173,7 +277,7 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 		// Execute each tool call
 		pendingWrite := false
 		for _, tc := range resp.ToolCalls {
-			result, pending, err := a.executeToolCall(ctx, tc, onTool)
+			result, pending, err := a.executeToolCall(ctx, tc, hookedOnTool)
 			output := result
 			isError := false
 			if err != nil {
@@ -202,8 +306,18 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 // runSubAgent executes a delegated task in an isolated agent loop: its own
 // message history, a read-only toolset (no sub_agent recursion, no writes) and
 // a sub-agent system prompt. The final assistant message is returned as the
-// report the parent sees as the tool result.
-func (a *Agent) runSubAgent(ctx context.Context, parent *session.State, task string) (string, error) {
+// report the parent sees as the tool result. When emitEvent is non-nil, the
+// sub-agent's progress (thinking, text, tool calls) is streamed out so the TUI
+// can replay it in a side pane.
+func (a *Agent) runSubAgent(ctx context.Context, parent *session.State, task string, emitEvent func(SubAgentEvent) error) (string, error) {
+	if emitEvent != nil {
+		_ = emitEvent(SubAgentEvent{Kind: "start", Task: task})
+	}
+	defer func() {
+		if emitEvent != nil {
+			_ = emitEvent(SubAgentEvent{Kind: "done"})
+		}
+	}()
 	if a.deps.Client == nil {
 		return "", fmt.Errorf("llm client not available")
 	}
@@ -213,7 +327,7 @@ func (a *Agent) runSubAgent(ctx context.Context, parent *session.State, task str
 	sub := &Agent{
 		deps: Dependencies{
 			Client:      a.deps.Client,
-			Registry:    a.deps.Registry.Without("sub_agent", "write_file", "edit_file"),
+			Registry:    a.deps.Registry.Without("sub_agent", "write_file", "edit_file", "mkdir", "move", "delete"),
 			Logger:      a.deps.Logger,
 			MaxTokens:   a.deps.MaxTokens,
 			Temperature: a.deps.Temperature,
@@ -222,14 +336,42 @@ func (a *Agent) runSubAgent(ctx context.Context, parent *session.State, task str
 	}
 	state := session.NewState("read", parent.Model, parent.Workspace)
 	state.Append("user", task)
-	if err := sub.runAgenticLoop(ctx, state, nil, func(string) error { return nil }); err != nil {
-		return "", err
+	var reportErr error
+	onTool := func(call ToolCall) {}
+	if emitEvent != nil {
+		onTool = func(call ToolCall) {
+			_ = emitEvent(SubAgentEvent{
+				Kind:       "tool",
+				ToolName:   call.Name,
+				ToolInput:  call.Input,
+				ToolOutput: call.Output,
+				Failed:     !call.Succeeded,
+			})
+		}
+	}
+	emit := func(string) error { return nil }
+	if emitEvent != nil {
+		emit = func(chunk string) error {
+			if strings.HasPrefix(chunk, "\x00thinking:") {
+				return emitEvent(SubAgentEvent{Kind: "thinking", Text: strings.TrimPrefix(chunk, "\x00thinking:")})
+			}
+			return emitEvent(SubAgentEvent{Kind: "text", Text: chunk})
+		}
+	}
+	if err := sub.runAgenticLoop(ctx, state, onTool, emit); err != nil {
+		reportErr = err
+		if emitEvent != nil {
+			_ = emitEvent(SubAgentEvent{Kind: "error", Text: err.Error()})
+		}
 	}
 	for i := len(state.Messages) - 1; i >= 0; i-- {
 		msg := state.Messages[i]
 		if msg.Role == "assistant" && strings.TrimSpace(msg.Content) != "" {
-			return msg.Content, nil
+			return msg.Content, reportErr
 		}
+	}
+	if reportErr != nil {
+		return "sub-agent failed", reportErr
 	}
 	return "sub-agent finished without a report", nil
 }
@@ -295,10 +437,10 @@ func (a *Agent) tryTool(ctx context.Context, input string, onTool func(ToolCall)
 		return true, record("read_file", trimmed, content, nil, err)
 	case "@search":
 		if len(parts) < 2 {
-			return true, record("search_text", trimmed, "", nil, fmt.Errorf("missing keyword"))
+			return true, record("grep", trimmed, "", nil, fmt.Errorf("missing keyword"))
 		}
-		results, err := a.deps.Files.SearchText(ctx, a.deps.Files.Workspace(), parts[1], "", false)
-		return true, record("search_text", trimmed, strings.Join(results, "\n"), nil, err)
+		results, err := a.deps.Files.Grep(ctx, a.deps.Files.Workspace(), parts[1], "", tools.GrepOptions{})
+		return true, record("grep", trimmed, strings.Join(results, "\n"), nil, err)
 	case "@write":
 		if len(parts) < 2 {
 			return true, record("write_file", trimmed, "", nil, fmt.Errorf("missing payload path|content"))
@@ -318,7 +460,7 @@ func (a *Agent) tryTool(ctx context.Context, input string, onTool func(ToolCall)
 		if !ok {
 			return true, record("edit_file", trimmed, "", nil, fmt.Errorf("invalid payload, use @edit path|old|new"))
 		}
-		preview, updated, err := a.deps.Files.PreviewEdit(path, oldText, newText)
+		preview, updated, err := a.deps.Files.PreviewEdit(path, oldText, newText, false)
 		pending := &tools.PendingWrite{Path: path, Content: updated, Diff: preview.Diff}
 		return true, record("edit_file", trimmed, preview.Diff, pending, err)
 	case "@subagent":
@@ -405,10 +547,20 @@ func (a *Agent) executeToolCall(ctx context.Context, tc llm.ToolCallEvent, onToo
 
 	start := time.Now()
 
+	// Bound every tool execution: a hung tool (shell children holding pipes
+	// open, an unresponsive MCP server) must degrade to a failed tool result,
+	// never stall the agent loop and the UI with it.
+	timeout := toolTimeout
+	if tc.Name == "sub_agent" {
+		timeout = subAgentToolTimeout
+	}
+	toolCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	// Tools backed by external sources (MCP) need nested JSON preserved; the
 	// flat map conversion above would destroy objects and arrays.
 	if raw, ok := tool.(tools.RawInputTool); ok {
-		result, err := raw.ExecuteRaw(ctx, tc.Input)
+		result, err := raw.ExecuteRaw(toolCtx, tc.Input)
 		duration := time.Since(start)
 		succeeded := err == nil && !result.Failed
 		if onTool != nil {
@@ -418,7 +570,7 @@ func (a *Agent) executeToolCall(ctx context.Context, tc llm.ToolCallEvent, onToo
 		return result.Output, result.Pending, nil
 	}
 
-	result, err := tool.Execute(ctx, input)
+	result, err := tool.Execute(toolCtx, input)
 	duration := time.Since(start)
 
 	call := ToolCall{

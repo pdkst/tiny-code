@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,7 +15,6 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/glamour"
-	"github.com/charmbracelet/glamour/styles"
 	"github.com/charmbracelet/lipgloss"
 
 	"tiny-code/internal/agent"
@@ -64,6 +64,8 @@ var modeList = []string{"read", "write", "plan", "bypass"}
 type Runner interface {
 	Run(context.Context, *session.State, string, func(agent.ToolCall), func(string) error) error
 	Continue(context.Context, *session.State, func(agent.ToolCall), func(string) error) error
+	// Compact summarizes and truncates the conversation (/compact).
+	Compact(context.Context, *session.State) (string, error)
 }
 
 type SessionManager interface {
@@ -150,12 +152,21 @@ type Model struct {
 	thinkingTouched bool
 	tickCount       int
 	// Markdown render cache keyed by content, valid for one width
-	mdCache      map[string]string
-	mdCacheWidth int
+	md mdState
 	// Last content pushed into the viewport (skip redundant re-wraps)
 	lastViewport string
 	// Pending write overlay
 	pendingIndex int
+	// Sub-agent panes: replay of each delegated run, shown on the right side
+	subPanes       map[string]*subAgentPane
+	subAgentByLine map[int]string // session line index -> sub-agent pane id
+	activeSub      string         // pane id currently displayed ("" = none)
+	// mouseJunkActive tracks an SGR mouse report whose ESC was parsed
+	// separately, so its remaining chunks can be swallowed before typing.
+	mouseJunkActive bool
+	// mouseEnabled reports whether the TUI captures mouse events. Turning it
+	// off (/mouse) releases the terminal's native select/copy.
+	mouseEnabled bool
 }
 
 type outputMsg string
@@ -164,6 +175,12 @@ type doneMsg struct{}
 type toolMsg struct{ call agent.ToolCall }
 type sessionsLoadedMsg struct{ sessions []session.Session }
 type renderTickMsg time.Time
+type compactMsg struct {
+	summary string
+	from    int // message count before compaction
+	err     error
+}
+type memoryEditedMsg struct{ err error }
 
 // toggleLine identifies a clickable toggle in the rendered viewport content.
 // lineIndex is the session line index, or -1 for the streaming-thinking toggle.
@@ -176,7 +193,7 @@ func NewModel(ctx context.Context, runner Runner, manager SessionManager, store 
 	input := textinput.New()
 	input.Placeholder = "Ask tiny-code"
 	input.Focus()
-	input.CharLimit = 4000
+	input.CharLimit = 20000
 	input.Width = 80
 
 	vp := viewport.New(80, 10)
@@ -191,17 +208,23 @@ func NewModel(ctx context.Context, runner Runner, manager SessionManager, store 
 		cfg:              cfg,
 		input:            input,
 		viewport:         vp,
-		status:           buildStatus(cfg.Agent.Name, state.Model, state.Workspace, state.Mode),
+		status:           buildStatus(cfg.Agent.Name, state.Model, state.Workspace, state.Mode, true),
 		events:           make(chan tea.Msg, 256),
 		expandedTools:    make(map[int]bool),
 		expandedThinking: make(map[int]bool),
 		toggleTargets:    make(map[int]toggleLine),
-		mdCache:          make(map[string]string),
+		subPanes:         make(map[string]*subAgentPane),
+		subAgentByLine:   make(map[int]string),
+		mouseEnabled:     true,
 	}
 }
 
-func buildStatus(agent, model, workspace, mode string) string {
-	return fmt.Sprintf("agent=%s model=%s mode=%s | %s", agent, model, mode, workspace)
+func buildStatus(agent, model, workspace, mode string, mouseEnabled bool) string {
+	status := fmt.Sprintf("agent=%s model=%s mode=%s | %s", agent, model, mode, workspace)
+	if !mouseEnabled {
+		status += " | mouse=off(/mouse)"
+	}
+	return status
 }
 
 // --- slash.EffectContext implementation ---
@@ -225,7 +248,8 @@ func (m *Model) NewSession(mode, model, workspace string) error {
 		return err
 	}
 	m.state.Mode = m.manager.Current().Mode
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
+	m.clearSubPanes()
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
 	m.updateViewport()
 	return nil
 }
@@ -233,6 +257,7 @@ func (m *Model) NewSession(mode, model, workspace string) error {
 func (m *Model) ClearSession() error {
 	_ = m.manager.ClearCurrent()
 	m.state.Messages = nil
+	m.clearSubPanes()
 	m.updateViewport()
 	return nil
 }
@@ -266,7 +291,8 @@ func (m *Model) SwitchSession(id string) error {
 	}
 	m.state.Messages = session.LinesToMessages(m.manager.CurrentLines())
 	m.state.Mode = m.manager.Current().Mode
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
+	m.clearSubPanes()
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
 	m.updateViewport()
 	return nil
 }
@@ -302,7 +328,7 @@ func (m *Model) SetAgent(name string) error {
 	if err := m.cfg.SaveConfigToDisk(); err != nil {
 		return fmt.Errorf("save agent: %w", err)
 	}
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
 	return nil
 }
 
@@ -327,7 +353,7 @@ func (m *Model) AppendLine(line slash.LineInfo) {
 
 func (m *Model) RefreshView() { m.updateViewport() }
 func (m *Model) UpdateStatus() {
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
 }
 
 func (m Model) Init() tea.Cmd {
@@ -374,7 +400,7 @@ func (m *Model) updateMode(newMode string) {
 		setter.SetMode(string(parsed))
 	}
 	_ = m.manager.UpdateMode(string(parsed))
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
 }
 
 // --- line rendering ---
@@ -408,6 +434,121 @@ func (m *Model) updateViewportStreaming() {
 	}
 }
 
+// --- sub-agent panes & layout ---
+
+// subPaneWidth is the terminal width reserved for the sub-agent replay pane.
+func (m *Model) subPaneWidth() int {
+	return max(40, m.width*2/5)
+}
+
+// applyLayout sizes the main viewport (and the active sub-agent pane) for the
+// current terminal size and pane state, then repaints both. The user's scroll
+// position survives the relayout — opening a pane while reading history must
+// not yank the view to the bottom.
+func (m *Model) applyLayout() {
+	if m.width <= 0 {
+		return
+	}
+	prevYOffset := m.viewport.YOffset
+	wasAtBottom := m.viewport.AtBottom()
+	vpW := m.width - 4
+	if m.activeSub != "" {
+		vpW = m.width - m.subPaneWidth() - 4
+	}
+	vpH := max(5, m.height-statusBarHeight-inputBoxHeight)
+	m.viewport = viewport.New(max(20, vpW), vpH)
+	m.md = mdState{} // width changed: invalidate markdown cache
+	content := m.renderLines()
+	m.lastViewport = content
+	m.viewport.SetContent(content)
+	if wasAtBottom || prevYOffset == 0 {
+		m.viewport.GotoBottom()
+	} else {
+		m.viewport.SetYOffset(prevYOffset)
+	}
+	if pane := m.activePane(); pane != nil {
+		pane.vp = viewport.New(max(20, m.subPaneWidth()-4), max(4, vpH-1))
+		pane.repaint(max(20, m.subPaneWidth()-4), true)
+	}
+}
+
+func (m *Model) activePane() *subAgentPane {
+	if m.activeSub == "" {
+		return nil
+	}
+	return m.subPanes[m.activeSub]
+}
+
+// toggleSubPane opens/closes the replay pane for a sub-agent run. Clicking a
+// different sub_agent line switches panes.
+func (m *Model) toggleSubPane(id string) {
+	if pane := m.subPanes[id]; pane == nil {
+		return
+	}
+	if m.activeSub == id {
+		m.activeSub = ""
+	} else {
+		m.activeSub = id
+	}
+	m.applyLayout()
+}
+
+// applySubAgentEvent folds a streamed sub-agent progress event into its pane.
+func (m *Model) applySubAgentEvent(ev subAgentEvent) {
+	pane := m.subPanes[ev.ID]
+	if pane == nil {
+		pane = newSubAgentPane(ev.ID, ev.Task)
+		m.subPanes[ev.ID] = pane
+	}
+	width := max(20, m.subPaneWidth()-4)
+	pane.applyEvent(width, ev)
+	// Newly opened pane may not have a viewport yet (if it was never shown
+	// the pane is rendered lazily on open via applyLayout).
+}
+
+// finishSubPanes stops all panes after a run ends.
+func (m *Model) finishSubPanes() {
+	width := max(20, m.subPaneWidth()-4)
+	for _, pane := range m.subPanes {
+		if pane.running {
+			pane.finalize()
+			pane.running = false
+			pane.repaint(width, false)
+		}
+	}
+}
+
+// clearSubPanes drops all pane state (session switch/new/clear).
+func (m *Model) clearSubPanes() {
+	m.subPanes = make(map[string]*subAgentPane)
+	m.subAgentByLine = make(map[int]string)
+	m.activeSub = ""
+}
+
+// renderSubPane renders the active sub-agent pane block (header + replay).
+func (m *Model) renderSubPane() string {
+	pane := m.activePane()
+	if pane == nil {
+		return ""
+	}
+	title := truncStr("sub-agent: "+pane.task, m.subPaneWidth()-6)
+	state := "running"
+	if !pane.running {
+		state = "done"
+	}
+	header := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("15")).
+		Background(lipgloss.Color("62")).
+		Padding(0, 1).
+		Width(m.subPaneWidth()).
+		Render(fmt.Sprintf("%s (%s, click sub_agent line to close)", title, state))
+	bodyStyle := lipgloss.NewStyle().
+		Border(lipgloss.NormalBorder(), false, true, false, true).
+		BorderForeground(lipgloss.Color("62"))
+	body := bodyStyle.Render(pane.vp.View())
+	return header + "\n" + body
+}
+
 // revealPos advances a typewriter offset through s, adaptively: the reveal
 // accelerates for long content so it always catches up shortly after the last
 // chunk arrives. The returned offset is a rune boundary.
@@ -426,141 +567,23 @@ func revealPos(s string, pos int) int {
 }
 
 func (m *Model) renderLines() string {
-	lines := m.manager.CurrentLines()
 	m.toggleTargets = make(map[int]toggleLine)
-	var result []string
-	whiteDot := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).Render("●")
-	greenDot := lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Render("●")
-	redDot := lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("●")
-	grayDot := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("●")
-
-	// contentRow tracks the cumulative viewport ROW index. toggleTargets must
-	// be keyed by rows as the viewport actually displays them: bubbles'
-	// viewport soft-wraps any content line wider than its width into multiple
-	// rows, so counting only "\n" shifts every toggle below a wide line (tool
-	// outputs, long user messages) and clicks land on the wrong row.
-	vw := m.viewport.Width
-	contentRowNo := 0
-	rowsOf := func(s string) int {
-		rows := 0
-		for _, seg := range strings.Split(s, "\n") {
-			if vw <= 0 || lipgloss.Width(seg) <= vw {
-				rows++
-				continue
-			}
-			wrapped := lipgloss.NewStyle().Width(vw).MaxWidth(vw).Render(seg)
-			rows += strings.Count(wrapped, "\n") + 1
-		}
-		return rows
-	}
-	appendContent := func(s string) {
-		result = append(result, s)
-		contentRowNo += rowsOf(s)
-	}
-	// toggleAt records a toggle target at the last row that appendContent(s)
-	// will occupy, before any further content is appended.
-	toggleAt := func(target toggleLine, s string) {
-		rows := rowsOf(s)
-		result = append(result, s)
-		m.toggleTargets[contentRowNo+rows-1] = target
-		contentRowNo += rows
-	}
-
-	for i, line := range lines {
-		switch line.Type {
-		case "user":
-			userStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2)
-			appendContent(whiteDot + " " + userStyle.Render(line.Content))
-		case "assistant":
-			contentWidth := max(20, m.viewport.Width-4)
-			assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
-			// Thinking happens before the answer is spoken, so it renders above
-			// the assistant message (and can be collapsed back to its label).
-			if line.Thinking != "" {
-				thinkingToggle := "▸ thinking"
-				if m.expandedThinking[i] {
-					thinkingToggle = "▾ thinking"
-				}
-				thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2)
-				toggleAt(toggleLine{kind: "thinking", lineIndex: i}, grayDot+" "+thinkingStyle.Render(thinkingToggle))
-				if m.expandedThinking[i] {
-					thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4).Width(contentWidth)
-					appendContent(thinkingStyleExpanded.Render(line.Thinking))
-				}
-			}
-			rendered := m.renderMarkdownCached(line.Content)
-			appendContent(whiteDot + " " + assistantStyle.Render(rendered))
-		case "tool":
-			dot := greenDot
-			if line.Failed {
-				dot = redDot
-			}
-			toolStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
-			if line.Failed {
-				toolStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
-			}
-			summary := toolInputSummary(line.ToolName, line.ToolInput)
-			toolLine := toolStyle.PaddingLeft(2).Render(fmt.Sprintf("%s(%s)", line.ToolName, summary))
-			appendContent(dot + " " + toolLine)
-			if line.ToolOutput != "" {
-				outputStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("7"))
-				if line.Failed {
-					outputStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
-				}
-				outputText := truncateOutput(line.ToolOutput, 5)
-				if m.expandedTools[i] {
-					outputText = line.ToolOutput
-				}
-				outputLines := strings.Split(outputText, "\n")
-				for j, ol := range outputLines {
-					// Diff lines: color by prefix
-					rendered := renderDiffLine(ol, outputStyle)
-					if j == 0 {
-						appendContent("  ⎿ " + rendered)
-					} else {
-						appendContent("    " + rendered)
-					}
-				}
-			}
-		case "slash":
-			appendContent(lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render(line.Content))
-		case "system":
-			appendContent(grayDot + " " + lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2).Render(line.Content))
-		case "clear":
-			appendContent(lipgloss.NewStyle().Foreground(lipgloss.Color("14")).Render("--- session cleared ---"))
-		case "error":
-			appendContent(redDot + " " + styleError.PaddingLeft(2).Render(line.Content))
-		case "pending":
-			appendContent(line.Content)
-		}
-	}
-	// Streaming block: thinking usually arrives first and must stay visible
-	// while it streams (typewriter), independent of whether answer text has
-	// started. Both blocks are gated on their own content, not on each other.
-	if m.currentResponse != "" || m.thinkingContent != "" {
-		contentWidth := max(20, m.viewport.Width-4)
-		if m.thinkingContent != "" {
-			thinkingToggle := "▸ thinking"
-			if m.expandedThinking[-1] {
-				thinkingToggle = "▾ thinking"
-			}
-			thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2)
-			toggleAt(toggleLine{kind: "thinking", lineIndex: -1}, grayDot+" "+thinkingStyle.Render(thinkingToggle))
-			if m.expandedThinking[-1] {
-				thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4).Width(contentWidth)
-				appendContent(thinkingStyleExpanded.Render(visibleSlice(m.thinkingContent, m.thinkingTypewriterPos)))
-			}
-		}
-		if m.currentResponse != "" {
-			rendered := m.renderMarkdownStream(visibleSlice(m.currentResponse, m.typewriterPos))
-			assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
-			appendContent(whiteDot + " " + assistantStyle.Render(rendered))
-		}
-	} else if m.busy {
-		dots := strings.Repeat(".", m.thinkingPhase+1)
-		appendContent(grayDot + " " + styleDim.PaddingLeft(2).Render("thinking"+dots))
-	}
-	return strings.Join(result, "\n")
+	content := renderConversation(convView{
+		lines:            m.manager.CurrentLines(),
+		streamText:       m.currentResponse,
+		streamThinking:   m.thinkingContent,
+		textPos:          m.typewriterPos,
+		thinkPos:         m.thinkingTypewriterPos,
+		busy:             m.busy,
+		thinkPhase:       m.thinkingPhase,
+		expandedTools:    m.expandedTools,
+		expandedThinking: m.expandedThinking,
+		md:               &m.md,
+		width:            m.viewport.Width,
+		targets:          m.toggleTargets,
+		subAgentLines:    m.subAgentByLine,
+	})
+	return content
 }
 
 // visibleSlice returns s[:pos] snapped forward to a rune boundary, so the
@@ -618,6 +641,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.typewriterPos = revealPos(m.currentResponse, m.typewriterPos)
 		m.thinkingTypewriterPos = revealPos(m.thinkingContent, m.thinkingTypewriterPos)
 		m.updateViewportStreaming()
+		// Sub-agent panes stream in parallel; advance their typewriters too.
+		for _, pane := range m.subPanes {
+			if pane.running {
+				pane.advance()
+				pane.repaint(max(20, pane.vp.Width), false)
+			}
+		}
 		return m, m.startRenderTick()
 	case sessionsLoadedMsg:
 		m.sessionList = msg.sessions
@@ -626,10 +656,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.input.Width = max(20, msg.Width-4)
-		viewportHeight := max(5, msg.Height-statusBarHeight-inputBoxHeight)
-		m.viewport = viewport.New(msg.Width-4, viewportHeight)
-		m.mdRenderer = nil // invalidate cached renderer for new width
-		m.updateViewport()
+		m.applyLayout()
 		return m, nil
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
@@ -645,6 +672,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleNormalKeys(msg)
 	case outputMsg:
 		content := string(msg)
+		if strings.HasPrefix(content, "\x00subagent:") {
+			raw := strings.TrimPrefix(content, "\x00subagent:")
+			if ev, ok := parseSubAgentEvent(raw); ok {
+				m.applySubAgentEvent(ev)
+			}
+			return m, nil
+		}
 		if strings.HasPrefix(content, "\x00thinking:") {
 			chunk := strings.TrimPrefix(content, "\x00thinking:")
 			// Auto-show thinking while it streams (unless the user took over).
@@ -685,6 +719,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Failed:     !msg.call.Succeeded,
 		})
 		m.expandedTools[len(m.manager.CurrentLines())-1] = false
+		if msg.call.SubAgentID != "" {
+			lineIdx := len(m.manager.CurrentLines()) - 1
+			m.subAgentByLine[lineIdx] = msg.call.SubAgentID
+			// The done event normally finalizes the pane; do it defensively in
+			// case the event was dropped or arrived before the tool line.
+			if pane := m.subPanes[msg.call.SubAgentID]; pane != nil {
+				pane.finalize()
+				pane.running = false
+				pane.repaint(max(20, pane.vp.Width), false)
+			}
+		}
 		if msg.call.Pending != nil {
 			if msg.call.Pending.IsNew || m.state.Mode == "bypass" {
 				if err := m.applier.ApplyWrite(msg.call.Pending.Path, msg.call.Pending.Content); err != nil {
@@ -703,6 +748,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case errMsg:
 		m.busy = false
 		m.cancel = nil
+		m.finishSubPanes()
 		m.currentResponse = ""
 		m.typewriterPos = 0
 		m.thinkingContent = ""
@@ -713,11 +759,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.appendLine(session.Line{Type: "error", Content: msg.err.Error()})
-		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode) + " error"
+		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled) + " error"
 		return m, nil
 	case doneMsg:
 		m.busy = false
 		m.cancel = nil
+		m.finishSubPanes()
 		if m.currentResponse != "" || m.thinkingContent != "" {
 			m.typewriterPos = len(m.currentResponse)
 			content := m.currentResponse
@@ -729,7 +776,33 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.thinkingTypewriterPos = 0
 		m.thinkingTouched = false
 		delete(m.expandedThinking, -1)
-		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
+		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
+		return m, nil
+	case compactMsg:
+		m.busy = false
+		m.cancel = nil
+		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
+		if m.interrupted {
+			// Esc already reported the interrupt; nothing else to show.
+			m.interrupted = false
+			return m, nil
+		}
+		if msg.err != nil {
+			m.appendLine(session.Line{Type: "error", Content: "compact failed: " + msg.err.Error()})
+			m.status += " error"
+			return m, nil
+		}
+		m.appendLine(session.Line{Type: "compact", Content: msg.summary})
+		m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("compacted %d messages into a summary", msg.from)})
+		m.updateViewport()
+		return m, nil
+	case memoryEditedMsg:
+		if msg.err != nil {
+			m.appendLine(session.Line{Type: "error", Content: "editor exited with: " + msg.err.Error()})
+		} else {
+			m.appendLine(session.Line{Type: "system", Content: "AGENTS.md saved — instructions apply from the next agent round"})
+		}
+		m.updateViewport()
 		return m, nil
 	}
 
@@ -790,7 +863,7 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.state.Interrupted = true
 			m.appendLine(session.Line{Type: "system", Content: "[interrupt] cancelled"})
-			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode) + " interrupted"
+			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled) + " interrupted"
 			return m, nil
 		}
 		if m.slashOpen {
@@ -803,14 +876,103 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case tea.KeyDown:
 		m.viewport.LineDown(1)
 		return m, nil
+	case tea.KeyPgUp:
+		m.viewport.HalfPageUp()
+		return m, nil
+	case tea.KeyPgDown:
+		m.viewport.HalfPageDown()
+		return m, nil
 	case tea.KeyEnter:
 		return m.handleEnterKey()
 	}
-	// Pass unhandled keys to input for typing
+	// Pass unhandled keys to input for typing. The input keeps full readline
+	// editing (←/→ word jumps via ctrl+b/f style bindings, ctrl+a/e home/end,
+	// ctrl+k/u/w cut, ctrl+v paste, terminal-native copy via mouse selection).
+	// Only ↑/↓ and PgUp/PgDn are reserved above for history scrolling.
+	if msg.Type == tea.KeyRunes && msg.Paste {
+		msg.Runes = sanitizePastedRunes(msg.Runes)
+	}
+	// Strip SGR mouse-sequence remnants. When a mouse report (e.g. wheel
+	// "ESC[<64;156;19M") is split across reads — common over remote/relay
+	// terminals — the ESC parses as Esc and the body types into the input as
+	// garbage like "[<64;156;19M". The body can also arrive merged with the
+	// user's next keystrokes in one message ("[<64;102;20Mhello"), so the
+	// remnant is stripped as a prefix and only the remainder is typed.
+	if msg.Type == tea.KeyRunes {
+		s := string(msg.Runes)
+		if rest, matched, terminated := stripMouseRemnant(s, m.mouseJunkActive); matched {
+			m.mouseJunkActive = !terminated
+			if rest == "" {
+				return m, nil
+			}
+			msg.Runes = []rune(rest)
+		} else {
+			m.mouseJunkActive = false // not a continuation after all
+		}
+	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	m.refreshSlashCompletion()
 	return m, cmd
+}
+
+// stripMouseRemnant removes a leading SGR mouse-report body from s. Such a
+// remnant is what's left of "ESC[<b;x;yM" when the ESC is parsed as a separate
+// Esc key: "[<b;x;y" prefix (midSequence=false) or a bare continuation
+// "b;x;y" (midSequence=true, from a previous incomplete chunk). It returns
+// the remaining text after the remnant, whether s started like one, and
+// whether the terminating M/m was seen (false means more chunks may follow).
+func stripMouseRemnant(s string, midSequence bool) (rest string, matched bool, terminated bool) {
+	body := s
+	if !midSequence {
+		if len(s) < 3 || !strings.HasPrefix(s, "[<") {
+			return s, false, false
+		}
+		body = s[2:]
+	}
+	if body == "" {
+		return s, false, false
+	}
+	for i, r := range body {
+		if r == 'M' || r == 'm' {
+			return body[i+1:], true, true
+		}
+		if r != ';' && (r < '0' || r > '9') {
+			return s, false, false
+		}
+	}
+	// Ran to the end without a terminator: incomplete remnant, swallow and
+	// wait for the next chunk.
+	return "", true, false
+}
+
+// sanitizePastedRunes flattens a bracketed paste for the single-line input:
+// newlines/carriage returns become spaces and other control bytes are dropped,
+// so a multi-line paste can never garble the input box.
+func sanitizePastedRunes(runes []rune) []rune {
+	out := make([]rune, 0, len(runes))
+	for _, r := range runes {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			out = append(out, ' ')
+		case r >= 0x20:
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// toggleMouse flips mouse capture: on = click/wheel interaction, off = the
+// terminal's native text selection and copy work again.
+func (m *Model) toggleMouse() tea.Cmd {
+	m.mouseEnabled = !m.mouseEnabled
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
+	if m.mouseEnabled {
+		m.appendLine(session.Line{Type: "system", Content: "mouse capture on — click & wheel active (/mouse to toggle)"})
+		return func() tea.Msg { return tea.EnableMouseCellMotion() }
+	}
+	m.appendLine(session.Line{Type: "system", Content: "mouse capture off — native select/copy restored; scroll with ↑/↓ PgUp/PgDn (/mouse to toggle)"})
+	return func() tea.Msg { return tea.DisableMouse() }
 }
 
 // --- Enter key handling ---
@@ -828,7 +990,7 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 	if m.pending == nil && emptyInput && m.busy && m.thinkingContent != "" {
 		m.thinkingTouched = true
 		m.expandedThinking[-1] = !m.expandedThinking[-1]
-		m.updateViewport()
+		m.updateViewportStreaming()
 		return m, nil
 	}
 	// Tool/thinking expansion when input is empty
@@ -839,7 +1001,7 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 			for i := len(lines) - 1; i >= 0; i-- {
 				if lines[i].Type == "assistant" && lines[i].Thinking != "" {
 					m.expandedThinking[i] = !m.expandedThinking[i]
-					m.updateViewport()
+					m.updateViewportStreaming()
 					return m, nil
 				}
 			}
@@ -847,7 +1009,7 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 			for i := len(lines) - 1; i >= 0; i-- {
 				if lines[i].Type == "tool" {
 					m.expandedTools[i] = !m.expandedTools[i]
-					m.updateViewport()
+					m.updateViewportStreaming()
 					return m, nil
 				}
 			}
@@ -877,14 +1039,50 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 
 // --- mouse handling ---
 
-// handleMouse toggles a clickable element (currently the thinking header)
-// when the user clicks on it. Clicking "▸ thinking" expands the thinking
-// content; clicking "▾ thinking" collapses it back to the label.
+// handleMouse routes mouse input: wheel scrolls the pane under the cursor
+// (main chat or sub-agent pane), and clicks toggle collapsible blocks —
+// thinking, tool output, or a sub_agent line which opens/closes its replay
+// pane on the right side.
 func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if !m.mouseEnabled {
+		return m, nil
+	}
+	// Wheel events come through as press + wheel buttons.
+	if msg.Action == tea.MouseActionPress {
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			m.scrollAt(msg.X, -3)
+			return m, nil
+		case tea.MouseButtonWheelDown:
+			m.scrollAt(msg.X, 3)
+			return m, nil
+		}
+	}
 	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
 		return m, nil
 	}
 	if m.overlay != overlayNone {
+		return m, nil
+	}
+	// Clicks right of the main viewport belong to the sub-agent pane.
+	if pane := m.activePane(); pane != nil && msg.X >= m.width-m.subPaneWidth() {
+		vr := msg.Y - 2 // status bar + pane header
+		if vr < 0 || vr >= pane.vp.Height {
+			return m, nil
+		}
+		target, ok := pane.targets[vr+pane.vp.YOffset]
+		if !ok {
+			return m, nil
+		}
+		switch target.kind {
+		case "thinking":
+			pane.expandedThinking[target.lineIndex] = !pane.expandedThinking[target.lineIndex]
+		case "tool":
+			pane.expandedTools[target.lineIndex] = !pane.expandedTools[target.lineIndex]
+		case "pending":
+			pane.expandedTools[target.lineIndex] = !pane.expandedTools[target.lineIndex]
+		}
+		pane.repaint(max(20, pane.vp.Width), false)
 		return m, nil
 	}
 	cl, ok := m.contentLineAt(msg.X, msg.Y)
@@ -904,9 +1102,34 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 	case "tool":
 		m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
+	case "pending":
+		m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
+	case "subagent":
+		if id := m.subAgentByLine[target.lineIndex]; id != "" {
+			m.toggleSubPane(id)
+			return m, nil
+		}
 	}
-	m.updateViewport()
+	m.updateViewportStreaming()
 	return m, nil
+}
+
+// scrollAt scrolls the main viewport or the sub-agent pane depending on which
+// half of the terminal the wheel event landed in.
+func (m *Model) scrollAt(x, lines int) {
+	if pane := m.activePane(); pane != nil && x >= m.width-m.subPaneWidth() {
+		if lines < 0 {
+			pane.vp.LineUp(-lines)
+		} else {
+			pane.vp.LineDown(lines)
+		}
+		return
+	}
+	if lines < 0 {
+		m.viewport.LineUp(-lines)
+	} else {
+		m.viewport.LineDown(lines)
+	}
 }
 
 // contentLineAt maps a terminal click position (0-based X/Y as delivered by
@@ -940,6 +1163,9 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 		if effectResult.Exit {
 			result.Exit = true
 		}
+		if effectResult.Data != "" {
+			result.Data = effectResult.Data
+		}
 	}
 
 	// Action dispatch for overlay commands
@@ -967,6 +1193,33 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 		m.openOverlay(overlayAgent)
 		m.agentIndex = 0
 		return m, nil
+	case slash.ActionToggleMouse:
+		cmd := m.toggleMouse()
+		m.closeSlashCompletion()
+		m.input.SetValue("")
+		return m, cmd
+	case slash.ActionSubmitPrompt:
+		// /init: show the command line, then run the generated prompt through
+		// the agent like a normal user turn.
+		m.appendLine(session.Line{Type: "slash", Content: value})
+		if result.Output != "" {
+			m.appendLine(session.Line{Type: "slash", Content: result.Output})
+		}
+		return m.startAgent(result.Data)
+	case slash.ActionCompact:
+		return m.startCompact(value, result)
+	case slash.ActionEditMemory:
+		m.closeSlashCompletion()
+		m.input.SetValue("")
+		editor := strings.Fields(os.Getenv("VISUAL"))
+		if len(editor) == 0 {
+			editor = strings.Fields(os.Getenv("EDITOR"))
+		}
+		if len(editor) == 0 {
+			editor = []string{"vi"}
+		}
+		cmd := exec.Command(editor[0], append(editor[1:], result.Data)...)
+		return m, tea.ExecProcess(cmd, func(err error) tea.Msg { return memoryEditedMsg{err: err} })
 	}
 
 	// Fallback: append slash output line
@@ -1011,7 +1264,7 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 	m.busy = true
 	m.interrupted = false
 	m.state.Interrupted = false
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode) + " running"
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled) + " running"
 	runCtx, cancel := context.WithCancel(m.ctx)
 	m.cancel = cancel
 	go func(input string) {
@@ -1027,6 +1280,37 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 		}
 		m.events <- doneMsg{}
 	}(value)
+	return m, m.startRenderTick()
+}
+
+// startCompact summarizes and truncates the conversation (/compact). It runs
+// like an agent turn: busy status, cancellable with Esc, result appended when
+// the summary comes back.
+func (m Model) startCompact(value string, result slash.Result) (tea.Model, tea.Cmd) {
+	m.appendLine(session.Line{Type: "slash", Content: value})
+	if result.Output != "" {
+		m.appendLine(session.Line{Type: "slash", Content: result.Output})
+	}
+	m.closeSlashCompletion()
+	m.input.SetValue("")
+	if m.cfg.APIKey() == "" {
+		m.appendLine(session.Line{Type: "error", Content: "api_key not configured - set it in ~/.tinycode/keys.json or env TINY_CODE_API_KEY"})
+		return m, nil
+	}
+	if len(m.state.Messages) == 0 {
+		m.appendLine(session.Line{Type: "system", Content: "nothing to compact: the conversation is empty"})
+		return m, nil
+	}
+	from := len(m.state.Messages)
+	m.busy = true
+	m.interrupted = false
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled) + " compacting"
+	runCtx, cancel := context.WithCancel(m.ctx)
+	m.cancel = cancel
+	go func() {
+		summary, err := m.runner.Compact(runCtx, m.state)
+		m.events <- compactMsg{summary: summary, from: from, err: err}
+	}()
 	return m, m.startRenderTick()
 }
 
@@ -1173,7 +1457,7 @@ func (m Model) startAgentContinue() (tea.Model, tea.Cmd) {
 	delete(m.expandedThinking, -1)
 	m.interrupted = false
 	m.state.Interrupted = false
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode) + " running"
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled) + " running"
 	runCtx, cancel := context.WithCancel(m.ctx)
 	m.cancel = cancel
 	go func() {
@@ -1259,7 +1543,7 @@ func (m Model) handleModelKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		selected := models[m.modelIndex]
 		m.cfg.Model.Name = selected.ID
 		m.state.Model = selected.ID
-		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
+		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
 		if err := m.cfg.SaveConfigToDisk(); err != nil {
 			m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save config: %v", err)})
 		}
@@ -1306,7 +1590,7 @@ func (m Model) handleAgentKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if err := m.cfg.SaveConfigToDisk(); err != nil {
 				m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save agent: %v", err)})
 			}
-			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
+			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
 		}
 		m.closeOverlay()
 		return m, nil
@@ -1393,7 +1677,7 @@ func (m Model) handleConfigKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("provider %s configured", m.configProvider)})
 			}
 			m.closeOverlay()
-			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode)
+			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
 			return m, nil
 		}
 		var cmd tea.Cmd
@@ -1486,16 +1770,10 @@ func (m Model) View() string {
 				Border(lipgloss.NormalBorder(), false, true, false, true).
 				BorderForeground(lipgloss.Color("62"))
 			body := bodyStyle.Render(m.viewport.View())
-			// Show the diff preview prominently with colored lines
+			// Pending write: dedicated file-update card (path + stats + colored diff)
 			diffView := ""
 			if m.pending != nil && m.pending.Diff != "" {
-				diffLines := strings.Split(m.pending.Diff, "\n")
-				var rendered []string
-				for _, dl := range diffLines {
-					rendered = append(rendered, renderDiffLine(dl, lipgloss.NewStyle().Foreground(lipgloss.Color("7"))))
-				}
-				diffStyle := lipgloss.NewStyle().Padding(0, 1)
-				diffView = diffStyle.Render(strings.Join(rendered, "\n"))
+				diffView = fileCard{Path: m.pending.Path, Diff: m.pending.Diff, Expanded: true, Width: max(40, m.width-4)}.View()
 			}
 			pendingChoices := renderSelectList("Pending write (↑↓ select, Enter confirm, Esc cancel):", pendingOptions, "", m.pendingIndex)
 			inputView = lipgloss.JoinVertical(lipgloss.Left, diffView, pendingChoices, inputView)
@@ -1517,6 +1795,9 @@ func (m Model) View() string {
 		Border(lipgloss.NormalBorder(), false, true, false, true).
 		BorderForeground(lipgloss.Color("62"))
 	body := bodyStyle.Render(m.viewport.View())
+	if pane := m.renderSubPane(); pane != "" {
+		body = lipgloss.JoinHorizontal(lipgloss.Top, body, pane)
+	}
 
 	completion := m.renderSlashCompletion()
 	if completion != "" {
@@ -1682,79 +1963,6 @@ func min(a int, b int) int {
 // renderDiffLine renders a diff line with colored backgrounds:
 // lines starting with "-" get dark red background, "+" get dark green background,
 // other lines use the base style.
-// renderMarkdownCached renders markdown using a cached glamour renderer and a
-// per-content result cache. Session history is immutable, so every repaint
-// during streaming hits the cache instead of re-running glamour (which is by
-// far the hottest path on long sessions). Falls back to plain text on error.
-func (m *Model) renderMarkdownCached(content string) string {
-	if content == "" {
-		return ""
-	}
-	width := max(20, m.viewport.Width-4)
-	if m.mdCache == nil || m.mdCacheWidth != width {
-		m.mdCache = make(map[string]string)
-		m.mdCacheWidth = width
-	}
-	if rendered, ok := m.mdCache[content]; ok {
-		return rendered
-	}
-	rendered := m.renderMarkdownWith(content, width)
-	// Crude size cap: drop the cache rather than growing without bound.
-	if len(m.mdCache) >= 512 {
-		m.mdCache = make(map[string]string)
-	}
-	m.mdCache[content] = rendered
-	return rendered
-}
-
-// renderMarkdownStream is for the growing streaming prefix, which changes on
-// every tick and would only churn the cache.
-func (m *Model) renderMarkdownStream(content string) string {
-	if content == "" {
-		return ""
-	}
-	return m.renderMarkdownWith(content, max(20, m.viewport.Width-4))
-}
-
-func (m *Model) renderMarkdownWith(content string, width int) string {
-	if m.mdRenderer == nil || m.mdWidth != width {
-		renderer, err := glamour.NewTermRenderer(
-			glamour.WithStyles(styles.DarkStyleConfig),
-			glamour.WithWordWrap(width),
-		)
-		if err != nil {
-			return content
-		}
-		m.mdRenderer = renderer
-		m.mdWidth = width
-	}
-	rendered, err := m.mdRenderer.Render(content)
-	if err != nil {
-		return content
-	}
-	return strings.TrimSpace(rendered)
-}
-
-// renderMarkdown is a standalone fallback that creates a renderer per call.
-// Prefer renderMarkdownCached for repeated use (e.g., during streaming).
-func renderMarkdown(content string, width int) string {
-	if content == "" {
-		return ""
-	}
-	renderer, err := glamour.NewTermRenderer(
-		glamour.WithStyles(styles.DarkStyleConfig),
-		glamour.WithWordWrap(width),
-	)
-	if err != nil {
-		return content
-	}
-	rendered, err := renderer.Render(content)
-	if err != nil {
-		return content
-	}
-	return strings.TrimSpace(rendered)
-}
-
 func renderDiffLine(line string, baseStyle lipgloss.Style) string {
 	if strings.HasPrefix(line, "-") {
 		return lipgloss.NewStyle().
@@ -1786,13 +1994,41 @@ func toolInputSummary(name, input string) string {
 			if path, ok := raw["path"].(string); ok {
 				return truncStr(path, 40)
 			}
-		case "search_text":
-			needle, _ := raw["needle"].(string)
+		case "grep":
+			pattern, _ := raw["pattern"].(string)
 			glob, _ := raw["glob"].(string)
 			if glob != "" {
-				return truncStr(fmt.Sprintf("%s in %s", needle, glob), 40)
+				return truncStr(fmt.Sprintf("%s in %s", pattern, glob), 40)
 			}
-			return truncStr(needle, 40)
+			return truncStr(pattern, 40)
+		case "glob":
+			if pattern, ok := raw["pattern"].(string); ok {
+				return truncStr(pattern, 40)
+			}
+		case "mkdir", "delete":
+			if path, ok := raw["path"].(string); ok {
+				return truncStr(path, 40)
+			}
+		case "move":
+			src, _ := raw["src"].(string)
+			dst, _ := raw["dst"].(string)
+			return truncStr(src+" -> "+dst, 40)
+		case "web_fetch":
+			if url, ok := raw["url"].(string); ok {
+				return truncStr(url, 40)
+			}
+		case "todo_write":
+			var items []interface{}
+			if rawTodos, ok := raw["todos"].([]interface{}); ok {
+				items = rawTodos
+			}
+			done, total := 0, len(items)
+			for _, it := range items {
+				if m, ok := it.(map[string]interface{}); ok && m["status"] == "completed" {
+					done++
+				}
+			}
+			return fmt.Sprintf("%d/%d done", done, total)
 		case "sub_agent":
 			if task, ok := raw["task"].(string); ok {
 				return truncStr(task, 30)
@@ -1810,7 +2046,7 @@ func toolInputSummary(name, input string) string {
 			return truncStr(strings.TrimSpace(strings.TrimPrefix(trimmed, "!")), 40)
 		}
 		return truncStr(trimmed, 40)
-	case "read_file", "write_file", "edit_file", "search_text":
+	case "read_file", "write_file", "edit_file", "grep":
 		parts := strings.SplitN(strings.TrimSpace(input), " ", 2)
 		if len(parts) >= 2 {
 			return truncStr(parts[1], 40)
@@ -1979,7 +2215,29 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 			if result.Exit {
 				return nil
 			}
-			continue
+			if result.Action == slash.ActionSubmitPrompt {
+				// /init: run the generated prompt through the agent below,
+				// like a normal user turn.
+				if mode := state.Mode; mode == "read" || mode == "plan" {
+					fmt.Fprintf(output, "note: current mode is %s — switch with /mode write so AGENTS.md can be saved\n", mode)
+				}
+				line = result.Data
+			} else if result.Action == slash.ActionCompact {
+				before := len(state.Messages)
+				summary, err := runner.Compact(ctx, state)
+				if err != nil {
+					fmt.Fprintf(output, "error: %v\n", err)
+				} else {
+					_ = manager.AppendLine(session.Line{Type: "compact", Content: summary})
+					fmt.Fprintf(output, "compacted %d messages into a summary:\n%s\n", before, summary)
+				}
+				continue
+			} else if result.Action == slash.ActionEditMemory {
+				fmt.Fprintf(output, "opening an editor is not supported in line mode — edit %s directly\n", result.Data)
+				continue
+			} else {
+				continue
+			}
 		}
 
 		var lastPending *tools.PendingWrite
@@ -2003,9 +2261,9 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 				}
 			}
 		}, func(chunk string) error {
-			// Line mode prints raw output; skip thinking chunks (they carry a
-			// \x00thinking: marker meant for the TUI) to keep pipes clean.
-			if strings.HasPrefix(chunk, "\x00thinking:") {
+			// Line mode prints raw output; skip control-prefixed chunks (thinking
+			// and sub-agent replay markers meant for the TUI) to keep pipes clean.
+			if strings.HasPrefix(chunk, "\x00thinking:") || strings.HasPrefix(chunk, "\x00subagent:") {
 				return nil
 			}
 			fmt.Fprint(output, chunk)
@@ -2048,7 +2306,7 @@ func runLineModeContinue(ctx context.Context, runner Runner, state *session.Stat
 			}
 		}
 	}, func(chunk string) error {
-		if strings.HasPrefix(chunk, "\x00thinking:") {
+		if strings.HasPrefix(chunk, "\x00thinking:") || strings.HasPrefix(chunk, "\x00subagent:") {
 			return nil
 		}
 		fmt.Fprint(output, chunk)

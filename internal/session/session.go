@@ -13,7 +13,7 @@ import (
 
 // Line represents a single line in session history.
 type Line struct {
-	Type       string    `json:"type"`        // "user", "assistant", "tool", "slash", "system", "clear"
+	Type       string    `json:"type"`        // "user", "assistant", "tool", "slash", "system", "clear", "compact"
 	Content    string    `json:"content"`     // main content
 	Thinking   string    `json:"thinking"`    // thinking content (hidden by default)
 	ToolName   string    `json:"tool_name"`   // only for tool type
@@ -552,6 +552,15 @@ func LinesToMessages(lines []Line) []Message {
 			i++
 		case "clear":
 			messages = nil
+			i++
+		case "compact":
+			// Compaction replaces everything before it with the stored summary,
+			// matching what agent.Compact did to the live state.
+			messages = []Message{{
+				Role:      "user",
+				Content:   "This conversation was compacted. Summary of everything before this point:\n\n" + line.Content,
+				CreatedAt: line.Timestamp,
+			}}
 			i++
 		}
 	}

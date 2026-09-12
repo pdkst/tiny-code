@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"syscall"
 	"time"
 
 	"tiny-code/internal/safety"
@@ -39,6 +40,19 @@ func (t *ShellTool) Run(ctx context.Context, command string) (*ShellResult, erro
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = t.checker.Workspace
+	// `sh -c` spawns child processes that inherit the stdout pipe. Killing sh
+	// on timeout does not close that pipe, so Output() would block forever on
+	// a child that keeps running (the classic frozen-UI bug). Put the command
+	// in its own process group and kill the whole group on cancel, plus a
+	// WaitDelay backstop for any survivor still holding the pipe.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 3 * time.Second
 	stdout, err := cmd.Output()
 	result := &ShellResult{Command: command, Stdout: string(stdout)}
 	if err == nil {

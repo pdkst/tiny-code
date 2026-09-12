@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,6 +37,15 @@ func (s stubRunner) Continue(ctx context.Context, state *session.State, onTool f
 	_ = state
 	_ = onTool
 	return emit("continued")
+}
+
+func (s stubRunner) Compact(ctx context.Context, state *session.State) (string, error) {
+	_ = ctx
+	if len(state.Messages) == 0 {
+		return "", fmt.Errorf("nothing to compact: the conversation is empty")
+	}
+	state.Messages = []session.Message{{Role: "user", Content: "compacted summary"}}
+	return "compacted summary", nil
 }
 
 type stubManager struct {
@@ -168,7 +178,7 @@ func TestSlashCompletionEnterRunsSelectedCommand(t *testing.T) {
 	if !model.slashOpen {
 		t.Fatal("expected slash completion to open")
 	}
-	// Suggestions sort alphabetically: /mcp (index 0), /mode (1), /model (2).
+	// Suggestions sort alphabetically: /mcp (0), /memory (1), /mode (2), /model (3).
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyDown})
 	next := updated.(Model)
 	if next.slashIndex != 1 {
@@ -178,6 +188,11 @@ func TestSlashCompletionEnterRunsSelectedCommand(t *testing.T) {
 	next = updated.(Model)
 	if next.slashIndex != 2 {
 		t.Fatalf("expected slashIndex 2 after second down arrow, got %d", next.slashIndex)
+	}
+	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyDown})
+	next = updated.(Model)
+	if next.slashIndex != 3 {
+		t.Fatalf("expected slashIndex 3 after third down arrow, got %d", next.slashIndex)
 	}
 	// Enter should run the highlighted command, not submit the raw "/m".
 	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyEnter})

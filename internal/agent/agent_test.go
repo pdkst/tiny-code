@@ -42,7 +42,7 @@ func newTestAgent(t *testing.T, responses []*llm.StreamResponse, systemPrompt fu
 	files := tools.NewFileTool(checker)
 	shell := tools.NewShellTool(checker, 5)
 	sub := tools.NewSubAgentTool(files)
-	registry := tools.NewRegistry(files, shell, sub)
+	registry := tools.NewRegistry(files, shell, sub, &tools.TodoStore{})
 	client := &scriptedClient{responses: responses}
 	ag := New(Dependencies{
 		Client:       client,
@@ -121,7 +121,7 @@ func TestSubAgentDelegationRunsIsolatedLoop(t *testing.T) {
 			t.Fatalf("sub-agent toolset must not contain %s, got %v", banned, names)
 		}
 	}
-	for _, want := range []string{"list_files", "read_file", "search_text"} {
+	for _, want := range []string{"list_files", "read_file", "grep", "glob"} {
 		if !contains(names, want) {
 			t.Fatalf("sub-agent toolset missing %s, got %v", want, names)
 		}

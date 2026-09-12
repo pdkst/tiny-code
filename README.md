@@ -9,6 +9,8 @@
 - 权限模式：`read` / `write` / `plan` / `bypass`，默认 `read`
 - 空输入框按 `Shift+Tab` 切换模式（`read` → `write` → `plan` → `bypass`）
 - 文件工具、shell 工具、subAgent 工具
+- AGENTS.md 工作区指令：项目级 + 用户全局自动注入系统提示，`/init` 生成、`/memory` 查看
+- `/compact` 会话压缩：上下文过长时把历史对话总结为一条摘要消息
 - Skill：自动发现 `SKILL.md` 技能（项目级 + 用户级），模型按需加载
 - MCP：连接 Model Context Protocol 服务器（stdio / streamable HTTP），发现并调用其工具、资源、提示模板
 - `Esc` 中断当前流式输出或工具执行
@@ -75,6 +77,20 @@ printf '/mode write\n@write .tinycode/demo.txt|hello\ny\n/exit\n' | go run ./cmd
 - `/agent [name]`
 - `/skill [name]`
 - `/mcp [server|reconnect <server>|refresh]`
+- `/init` — 分析代码库并生成/改进 `AGENTS.md`
+- `/compact` — 压缩会话上下文为摘要
+- `/memory [open]` — 查看已加载的 AGENTS.md；`open` 用 `$EDITOR` 打开项目级文件
+
+## AGENTS.md
+
+tiny-code 支持 AGENTS.md 工作区指令文件，两处可选位置都会加载并注入系统提示：
+
+- `<项目根>/AGENTS.md` — 项目级约定（建议提交到仓库）
+- `~/.tinycode/AGENTS.md` — 用户全局指令
+
+- 每轮对话前重新读取，修改后无需重启即生效
+- `/init` 让模型分析代码库（构建/测试命令、目录结构、约定）后写入项目级 AGENTS.md；文件已存在时会改进它。需要 `write` 模式
+- `/memory` 查看两个文件的路径与内容，`/memory open` 在 `$EDITOR`（或 `VISUAL`）中编辑项目级文件
 
 ## Skills
 

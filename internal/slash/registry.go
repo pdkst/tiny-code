@@ -30,6 +30,10 @@ func NewRegistry() *Registry {
 	r.Register(&AgentCommand{})
 	r.Register(&SkillCommand{})
 	r.Register(&MCPCommand{})
+	r.Register(&MouseCommand{})
+	r.Register(&InitCommand{})
+	r.Register(&CompactCommand{})
+	r.Register(&MemoryCommand{})
 	return r
 }
 
@@ -65,13 +69,14 @@ func (r *Registry) Handle(input string) Result {
 		return cmd.Handle(trimmed)
 	}
 	// Try prefix match for /mode <arg>, /rename <arg>, /agent <arg>,
-	// /skill <name>, /mcp <subcommand>
+	// /skill <name>, /mcp <subcommand>, /memory [open]
 	for prefix, name := range map[string]string{
 		"/mode ":   "/mode",
 		"/rename ": "/rename",
 		"/agent ":  "/agent",
 		"/skill ":  "/skill",
 		"/mcp ":    "/mcp",
+		"/memory ": "/memory",
 	} {
 		if strings.HasPrefix(trimmed, prefix) {
 			return r.commands[name].Handle(trimmed)
@@ -86,12 +91,14 @@ func (r *Registry) CompletePublic(input string) []Suggestion {
 	if !strings.HasPrefix(trimmed, "/") {
 		return nil
 	}
-	// Check /mode sub-completions
-	if strings.HasPrefix(trimmed, "/mode") {
-		if cmd := r.resolve("/mode"); cmd != nil {
-			suggestions := cmd.Complete(trimmed)
-			if len(suggestions) > 0 {
-				return suggestions
+	// Check /mode and /memory sub-completions
+	for prefix, name := range map[string]string{"/mode": "/mode", "/memory": "/memory"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			if cmd := r.resolve(name); cmd != nil {
+				suggestions := cmd.Complete(trimmed)
+				if len(suggestions) > 0 {
+					return suggestions
+				}
 			}
 		}
 	}
