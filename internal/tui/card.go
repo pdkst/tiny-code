@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,6 +22,11 @@ import (
 //
 // The first row (header) is the clickable expand/collapse target, so callers
 // registering mouse targets should map the card's first row.
+// maxToolOutputLines caps the output shown inside an expanded tool card so a
+// huge result (grep over a big tree, a noisy build) can't stall rendering.
+// The collapsed header still counts the full output.
+const maxToolOutputLines = 400
+
 type toolCard struct {
 	Name     string
 	Input    string
@@ -27,7 +34,9 @@ type toolCard struct {
 	Duration string
 	Failed   bool
 	Expanded bool
-	Width    int
+	// Replay marks a sub_agent run whose replay pane opens on click.
+	Replay bool
+	Width  int
 }
 
 var (
@@ -112,6 +121,9 @@ func (c toolCard) headerRow(width int) string {
 	if d := shortDuration(c.Duration); d != "" {
 		right += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render(d)
 	}
+	if c.Replay {
+		right += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("⤢ replay")
+	}
 	return lipgloss.NewStyle().MaxWidth(c.Width).Render(joinHeaderRow(left, right, width))
 }
 
@@ -126,7 +138,7 @@ func (c toolCard) bodyLines(inner int) []string {
 		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2).
 			Render("$ "+truncateToWidth(summary, inner-4)))
 	}
-	output := strings.TrimRight(c.Output, "\n")
+	output := truncateOutput(strings.TrimRight(c.Output, "\n"), maxToolOutputLines)
 	if output != "" {
 		for j, ol := range strings.Split(output, "\n") {
 			rendered := renderDiffLine(truncateToWidth(ol, inner-6), bodyStyle)
@@ -273,4 +285,123 @@ func pendingPathFromDiff(diff string) string {
 		}
 	}
 	return "file"
+}
+
+// --- shared display helpers ---
+
+// renderDiffLine renders a diff line with colored backgrounds: lines starting
+// with "-" get dark red background, "+" get dark green background, other lines
+// use the base style.
+func renderDiffLine(line string, baseStyle lipgloss.Style) string {
+	if strings.HasPrefix(line, "-") {
+		return lipgloss.NewStyle().
+			Foreground(lipgloss.Color("9")).
+			Background(lipgloss.Color("52")).
+			Render(line)
+	}
+	if strings.HasPrefix(line, "+") {
+		return lipgloss.NewStyle().
+			Foreground(lipgloss.Color("2")).
+			Background(lipgloss.Color("22")).
+			Render(line)
+	}
+	return baseStyle.Render(line)
+}
+
+// toolInputSummary extracts a concise display string from tool name + input.
+// Truncation is display-width aware (CJK-safe) and the fallback for unknown
+// input shapes is deterministic (sorted keys), so repaints produce identical
+// content and the viewport's change detection stays effective.
+func toolInputSummary(name, input string) string {
+	if input == "" {
+		return ""
+	}
+	var raw map[string]interface{}
+	if err := json.Unmarshal([]byte(input), &raw); err == nil {
+		switch name {
+		case "run_shell":
+			if cmd, ok := raw["command"].(string); ok {
+				return truncateToWidth(cmd, 40)
+			}
+		case "read_file", "write_file", "edit_file", "list_files":
+			if path, ok := raw["path"].(string); ok {
+				return truncateToWidth(path, 40)
+			}
+		case "grep":
+			pattern, _ := raw["pattern"].(string)
+			glob, _ := raw["glob"].(string)
+			if glob != "" {
+				return truncateToWidth(fmt.Sprintf("%s in %s", pattern, glob), 40)
+			}
+			return truncateToWidth(pattern, 40)
+		case "glob":
+			if pattern, ok := raw["pattern"].(string); ok {
+				return truncateToWidth(pattern, 40)
+			}
+		case "mkdir", "delete":
+			if path, ok := raw["path"].(string); ok {
+				return truncateToWidth(path, 40)
+			}
+		case "move":
+			src, _ := raw["src"].(string)
+			dst, _ := raw["dst"].(string)
+			return truncateToWidth(src+" -> "+dst, 40)
+		case "web_fetch":
+			if url, ok := raw["url"].(string); ok {
+				return truncateToWidth(url, 40)
+			}
+		case "todo_write":
+			var items []interface{}
+			if rawTodos, ok := raw["todos"].([]interface{}); ok {
+				items = rawTodos
+			}
+			done, total := 0, len(items)
+			for _, it := range items {
+				if m, ok := it.(map[string]interface{}); ok && m["status"] == "completed" {
+					done++
+				}
+			}
+			return fmt.Sprintf("%d/%d done", done, total)
+		case "sub_agent":
+			if task, ok := raw["task"].(string); ok {
+				return truncateToWidth(task, 30)
+			}
+		}
+		// Unknown shape: summarize the first key in sorted order so repeated
+		// renders are stable.
+		keys := make([]string, 0, len(raw))
+		for k := range raw {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			return truncateToWidth(k+"="+fmt.Sprintf("%v", raw[k]), 40)
+		}
+		return ""
+	}
+	switch name {
+	case "run_shell":
+		trimmed := strings.TrimSpace(input)
+		if strings.HasPrefix(trimmed, "!") {
+			return truncateToWidth(strings.TrimSpace(strings.TrimPrefix(trimmed, "!")), 40)
+		}
+		return truncateToWidth(trimmed, 40)
+	case "read_file", "write_file", "edit_file", "grep":
+		// Manual "@tool path|payload" invocations: show the part after the name.
+		parts := strings.SplitN(strings.TrimSpace(input), " ", 2)
+		if len(parts) >= 2 {
+			return truncateToWidth(parts[1], 40)
+		}
+	}
+	return truncateToWidth(input, 40)
+}
+
+// truncateOutput keeps the first N lines and shows the remaining count.
+func truncateOutput(output string, maxLines int) string {
+	lines := strings.Split(output, "\n")
+	if len(lines) <= maxLines {
+		return output
+	}
+	remaining := len(lines) - maxLines
+	return strings.Join(lines[:maxLines], "\n") + fmt.Sprintf("\n  … +%d lines", remaining)
 }

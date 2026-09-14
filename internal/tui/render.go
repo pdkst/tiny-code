@@ -2,6 +2,7 @@ package tui
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/viewport"
@@ -78,6 +79,10 @@ type convView struct {
 	subAgentLines map[int]string
 }
 
+// maxThinkingLines caps an expanded thinking block so a very long reasoning
+// trace can't dominate the viewport or stall rendering.
+const maxThinkingLines = 400
+
 // renderConversation paints session lines plus the streaming block in the
 // shared chat style: dot markers, collapsible thinking, tool output trees and
 // separators between turns and blocks.
@@ -146,15 +151,16 @@ func renderConversation(v convView) string {
 			// the assistant message (and can be collapsed back to its label).
 			if line.Thinking != "" {
 				gap()
-				thinkingToggle := "▸ thinking"
-				if v.expandedThinking[i] {
-					thinkingToggle = "▾ thinking"
-				}
 				thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2)
-				toggleAt(toggleLine{kind: "thinking", lineIndex: i}, grayDot+" "+thinkingStyle.Render(thinkingToggle))
+				state := "▸"
+				if v.expandedThinking[i] {
+					state = "▾"
+				}
+				label := fmt.Sprintf("%s thinking · %d lines", state, strings.Count(line.Thinking, "\n")+1)
+				toggleAt(toggleLine{kind: "thinking", lineIndex: i}, grayDot+" "+thinkingStyle.Render(label))
 				if v.expandedThinking[i] {
 					thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4).Width(contentWidth)
-					appendContent(thinkingStyleExpanded.Render(line.Thinking))
+					appendContent(thinkingStyleExpanded.Render(truncateOutput(line.Thinking, maxThinkingLines)))
 				}
 			}
 			rendered := v.md.render(line.Content, contentWidth)
@@ -168,6 +174,7 @@ func renderConversation(v convView) string {
 				Duration: line.Duration,
 				Failed:   line.Failed,
 				Expanded: v.expandedTools[i],
+				Replay:   v.subAgentLines[i] != "",
 				Width:    vw,
 			}.View()
 			// The whole card is clickable (expand/collapse, or open the
@@ -198,6 +205,9 @@ func renderConversation(v convView) string {
 		case "error":
 			gap()
 			appendContent(redDot + " " + styleError.PaddingLeft(2).Render(line.Content))
+		case "changes":
+			gap()
+			appendContent(changesCardFromJSON(line.Content, vw).View())
 		case "pending":
 			gap()
 			card := fileCard{Path: pendingPathFromDiff(line.Content), Diff: line.Content,
@@ -220,15 +230,17 @@ func renderConversation(v convView) string {
 		contentWidth := max(20, vw-4)
 		if v.streamThinking != "" {
 			gap()
-			thinkingToggle := "▸ thinking"
-			if v.expandedThinking[-1] {
-				thinkingToggle = "▾ thinking"
-			}
 			thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2)
-			toggleAt(toggleLine{kind: "thinking", lineIndex: -1}, grayDot+" "+thinkingStyle.Render(thinkingToggle))
+			state := "▸"
+			if v.expandedThinking[-1] {
+				state = "▾"
+			}
+			revealed := visibleSlice(v.streamThinking, v.thinkPos)
+			label := fmt.Sprintf("%s thinking · %d lines", state, strings.Count(revealed, "\n")+1)
+			toggleAt(toggleLine{kind: "thinking", lineIndex: -1}, grayDot+" "+thinkingStyle.Render(label))
 			if v.expandedThinking[-1] {
 				thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4).Width(contentWidth)
-				appendContent(thinkingStyleExpanded.Render(visibleSlice(v.streamThinking, v.thinkPos)))
+				appendContent(thinkingStyleExpanded.Render(truncateOutput(revealed, maxThinkingLines)))
 			}
 		}
 		if v.streamText != "" {

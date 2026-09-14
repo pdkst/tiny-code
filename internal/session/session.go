@@ -13,7 +13,7 @@ import (
 
 // Line represents a single line in session history.
 type Line struct {
-	Type       string    `json:"type"`        // "user", "assistant", "tool", "slash", "system", "clear", "compact"
+	Type       string    `json:"type"`        // "user", "assistant", "tool", "slash", "system", "clear", "compact", "changes"
 	Content    string    `json:"content"`     // main content
 	Thinking   string    `json:"thinking"`    // thinking content (hidden by default)
 	ToolName   string    `json:"tool_name"`   // only for tool type
@@ -548,7 +548,9 @@ func LinesToMessages(lines []Line) []Message {
 		case "error":
 			messages = append(messages, Message{Role: "assistant", Content: "Error: " + line.Content, CreatedAt: line.Timestamp})
 			i++
-		case "pending":
+		case "pending", "changes":
+			// Display-only lines (diff preview, workspace-change summary);
+			// they carry no LLM conversation context.
 			i++
 		case "clear":
 			messages = nil

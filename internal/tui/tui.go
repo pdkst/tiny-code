@@ -1,9 +1,7 @@
 package tui
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -161,6 +159,10 @@ type Model struct {
 	subPanes       map[string]*subAgentPane
 	subAgentByLine map[int]string // session line index -> sub-agent pane id
 	activeSub      string         // pane id currently displayed ("" = none)
+	// Workspace changes observed during the current agent turn, summarized in
+	// a card when the run finishes.
+	turnChanges   []changeEntry
+	turnChangeIdx map[string]int
 	// mouseJunkActive tracks an SGR mouse report whose ESC was parsed
 	// separately, so its remaining chunks can be swallowed before typing.
 	mouseJunkActive bool
@@ -215,6 +217,7 @@ func NewModel(ctx context.Context, runner Runner, manager SessionManager, store 
 		toggleTargets:    make(map[int]toggleLine),
 		subPanes:         make(map[string]*subAgentPane),
 		subAgentByLine:   make(map[int]string),
+		turnChangeIdx:    make(map[string]int),
 		mouseEnabled:     true,
 	}
 }
@@ -434,6 +437,62 @@ func (m *Model) updateViewportStreaming() {
 	}
 }
 
+// --- streaming & turn-change state helpers ---
+
+// resetStreaming clears the in-flight streaming buffers and typewriter state.
+func (m *Model) resetStreaming() {
+	m.currentResponse = ""
+	m.thinkingContent = ""
+	m.typewriterPos = 0
+	m.thinkingTypewriterPos = 0
+	m.thinkingTouched = false
+	delete(m.expandedThinking, -1)
+}
+
+// flushStreamingLine folds whatever streamed so far into a completed assistant
+// history line, so the next block (a tool card, a new turn) starts below text
+// that already arrived.
+func (m *Model) flushStreamingLine() {
+	if m.currentResponse == "" && m.thinkingContent == "" {
+		return
+	}
+	m.appendLine(session.Line{Type: "assistant", Content: m.currentResponse, Thinking: m.thinkingContent})
+	m.resetStreaming()
+}
+
+// recordChange folds a workspace mutation into the per-turn tracker, keeping
+// one entry per path: a later edit doesn't outweigh an earlier creation.
+func (m *Model) recordChange(e changeEntry) {
+	key := e.Path
+	if e.Action == changeMoved {
+		key = e.Dst
+	}
+	if i, ok := m.turnChangeIdx[key]; ok {
+		if m.turnChanges[i].Action == changeCreated && e.Action == changeUpdated {
+			return
+		}
+		m.turnChanges[i] = e
+		return
+	}
+	m.turnChanges = append(m.turnChanges, e)
+	m.turnChangeIdx[key] = len(m.turnChanges) - 1
+}
+
+// flushTurnChanges appends the workspace-change summary collected during the
+// finished run and resets the tracker.
+func (m *Model) flushTurnChanges() {
+	if len(m.turnChanges) == 0 {
+		return
+	}
+	m.appendLine(session.Line{Type: "changes", Content: changesToJSON(m.turnChanges)})
+	m.resetTurnChanges()
+}
+
+func (m *Model) resetTurnChanges() {
+	m.turnChanges = nil
+	m.turnChangeIdx = make(map[string]int)
+}
+
 // --- sub-agent panes & layout ---
 
 // subPaneWidth is the terminal width reserved for the sub-agent replay pane.
@@ -523,6 +582,7 @@ func (m *Model) clearSubPanes() {
 	m.subPanes = make(map[string]*subAgentPane)
 	m.subAgentByLine = make(map[int]string)
 	m.activeSub = ""
+	m.resetTurnChanges()
 }
 
 // renderSubPane renders the active sub-agent pane block (header + replay).
@@ -531,7 +591,7 @@ func (m *Model) renderSubPane() string {
 	if pane == nil {
 		return ""
 	}
-	title := truncStr("sub-agent: "+pane.task, m.subPaneWidth()-6)
+	title := truncateToWidth("sub-agent: "+pane.task, m.subPaneWidth()-6)
 	state := "running"
 	if !pane.running {
 		state = "done"
@@ -698,18 +758,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case toolMsg:
 		// Finalize any pending streaming text before appending the tool line,
 		// so the text appears above the tool call in correct order.
-		if m.currentResponse != "" || m.thinkingContent != "" {
-			content := m.currentResponse
-			m.currentResponse = ""
-			thinking := m.thinkingContent
-			m.thinkingContent = ""
-			m.appendLine(session.Line{Type: "assistant", Content: content, Thinking: thinking})
-		}
-		// Reset streaming state so the next segment types out from scratch.
-		m.typewriterPos = 0
-		m.thinkingTypewriterPos = 0
-		m.thinkingTouched = false
-		delete(m.expandedThinking, -1)
+		m.flushStreamingLine()
 		m.appendLine(session.Line{
 			Type:       "tool",
 			ToolName:   msg.call.Name,
@@ -730,29 +779,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				pane.repaint(max(20, pane.vp.Width), false)
 			}
 		}
-		if msg.call.Pending != nil {
-			if msg.call.Pending.IsNew || m.state.Mode == "bypass" {
-				if err := m.applier.ApplyWrite(msg.call.Pending.Path, msg.call.Pending.Content); err != nil {
+		if pending := msg.call.Pending; pending != nil {
+			if pending.IsNew || m.state.Mode == "bypass" {
+				if err := m.applier.ApplyWrite(pending.Path, pending.Content); err != nil {
 					m.appendLine(session.Line{Type: "error", Content: err.Error()})
 				} else {
-					m.appendLine(session.Line{Type: "system", Content: "wrote " + msg.call.Pending.Path})
+					m.appendLine(session.Line{Type: "system", Content: "wrote " + pending.Path})
+					m.recordChange(appliedWriteChange(pending))
 				}
 			} else {
-				m.pending = msg.call.Pending
+				m.pending = pending
 				m.pendingIndex = 0
-				m.appendLine(session.Line{Type: "pending", Content: msg.call.Pending.Diff})
+				m.appendLine(session.Line{Type: "pending", Content: pending.Diff})
 				m.openOverlay(overlayPending)
 			}
+		} else if change, ok := workspaceChangeFromCall(msg.call); ok {
+			m.recordChange(change)
 		}
 		return m, nil
 	case errMsg:
 		m.busy = false
 		m.cancel = nil
 		m.finishSubPanes()
-		m.currentResponse = ""
-		m.typewriterPos = 0
-		m.thinkingContent = ""
-		m.thinkingTypewriterPos = 0
+		m.resetStreaming()
+		// Writes that already landed still count, even on a failed run.
+		m.flushTurnChanges()
 		if m.interrupted {
 			// User-initiated interrupt already reported; don't stack a
 			// "context canceled" error line on top of it.
@@ -765,17 +816,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		m.cancel = nil
 		m.finishSubPanes()
-		if m.currentResponse != "" || m.thinkingContent != "" {
-			m.typewriterPos = len(m.currentResponse)
-			content := m.currentResponse
-			m.currentResponse = ""
-			thinking := m.thinkingContent
-			m.thinkingContent = ""
-			m.appendLine(session.Line{Type: "assistant", Content: content, Thinking: thinking})
-		}
-		m.thinkingTypewriterPos = 0
-		m.thinkingTouched = false
-		delete(m.expandedThinking, -1)
+		m.flushStreamingLine()
+		m.flushTurnChanges()
 		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
 		return m, nil
 	case compactMsg:
@@ -850,17 +892,7 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.interrupted = true
 			// Persist whatever already streamed in so the partial answer
 			// survives (and the frozen streaming block doesn't linger).
-			if m.currentResponse != "" || m.thinkingContent != "" {
-				content := m.currentResponse
-				thinking := m.thinkingContent
-				m.currentResponse = ""
-				m.thinkingContent = ""
-				m.typewriterPos = 0
-				m.thinkingTypewriterPos = 0
-				m.thinkingTouched = false
-				delete(m.expandedThinking, -1)
-				m.appendLine(session.Line{Type: "assistant", Content: content, Thinking: thinking})
-			}
+			m.flushStreamingLine()
 			m.state.Interrupted = true
 			m.appendLine(session.Line{Type: "system", Content: "[interrupt] cancelled"})
 			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled) + " interrupted"
@@ -1248,13 +1280,9 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 		_ = m.manager.RenameCurrent(truncated)
 		_ = m.manager.PersistCurrent()
 	}
-	m.currentResponse = ""
-	m.thinkingContent = ""
-	m.typewriterPos = 0
-	m.thinkingTypewriterPos = 0
-	m.thinkingTouched = false
+	m.resetStreaming()
+	m.resetTurnChanges()
 	m.tickCount = 0
-	delete(m.expandedThinking, -1)
 	m.closeSlashCompletion()
 	m.input.SetValue("")
 	if m.cfg.APIKey() == "" {
@@ -1405,6 +1433,7 @@ func (m Model) handlePendingConfirm() (tea.Model, tea.Cmd) {
 			}
 		} else {
 			m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("wrote %s", pending.Path)})
+			m.recordChange(appliedWriteChange(pending))
 			if pending.ToolUseID != "" {
 				m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("wrote %s", pending.Path), false)
 			}
@@ -1448,13 +1477,8 @@ func (m Model) handlePendingCancel() {
 
 func (m Model) startAgentContinue() (tea.Model, tea.Cmd) {
 	m.busy = true
-	m.currentResponse = ""
-	m.thinkingContent = ""
-	m.typewriterPos = 0
-	m.thinkingTypewriterPos = 0
-	m.thinkingTouched = false
+	m.resetStreaming()
 	m.tickCount = 0
-	delete(m.expandedThinking, -1)
 	m.interrupted = false
 	m.state.Interrupted = false
 	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled) + " running"
@@ -1943,134 +1967,7 @@ func (m Model) inputStyle() lipgloss.Style {
 
 // --- utilities ---
 
-func max(a int, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func min(a int, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-// --- tool display helpers ---
-
-// toolInputSummary extracts a concise display string from tool name + input.
-// renderDiffLine renders a diff line with colored backgrounds:
-// lines starting with "-" get dark red background, "+" get dark green background,
-// other lines use the base style.
-func renderDiffLine(line string, baseStyle lipgloss.Style) string {
-	if strings.HasPrefix(line, "-") {
-		return lipgloss.NewStyle().
-			Foreground(lipgloss.Color("9")).
-			Background(lipgloss.Color("52")).
-			Render(line)
-	}
-	if strings.HasPrefix(line, "+") {
-		return lipgloss.NewStyle().
-			Foreground(lipgloss.Color("2")).
-			Background(lipgloss.Color("22")).
-			Render(line)
-	}
-	return baseStyle.Render(line)
-}
-
-func toolInputSummary(name, input string) string {
-	if input == "" {
-		return ""
-	}
-	var raw map[string]interface{}
-	if err := json.Unmarshal([]byte(input), &raw); err == nil {
-		switch name {
-		case "run_shell":
-			if cmd, ok := raw["command"].(string); ok {
-				return truncStr(cmd, 40)
-			}
-		case "read_file", "write_file", "edit_file", "list_files":
-			if path, ok := raw["path"].(string); ok {
-				return truncStr(path, 40)
-			}
-		case "grep":
-			pattern, _ := raw["pattern"].(string)
-			glob, _ := raw["glob"].(string)
-			if glob != "" {
-				return truncStr(fmt.Sprintf("%s in %s", pattern, glob), 40)
-			}
-			return truncStr(pattern, 40)
-		case "glob":
-			if pattern, ok := raw["pattern"].(string); ok {
-				return truncStr(pattern, 40)
-			}
-		case "mkdir", "delete":
-			if path, ok := raw["path"].(string); ok {
-				return truncStr(path, 40)
-			}
-		case "move":
-			src, _ := raw["src"].(string)
-			dst, _ := raw["dst"].(string)
-			return truncStr(src+" -> "+dst, 40)
-		case "web_fetch":
-			if url, ok := raw["url"].(string); ok {
-				return truncStr(url, 40)
-			}
-		case "todo_write":
-			var items []interface{}
-			if rawTodos, ok := raw["todos"].([]interface{}); ok {
-				items = rawTodos
-			}
-			done, total := 0, len(items)
-			for _, it := range items {
-				if m, ok := it.(map[string]interface{}); ok && m["status"] == "completed" {
-					done++
-				}
-			}
-			return fmt.Sprintf("%d/%d done", done, total)
-		case "sub_agent":
-			if task, ok := raw["task"].(string); ok {
-				return truncStr(task, 30)
-			}
-		}
-		for k, v := range raw {
-			s := fmt.Sprintf("%v", v)
-			return truncStr(k+"="+s, 40)
-		}
-	}
-	switch name {
-	case "run_shell":
-		trimmed := strings.TrimSpace(input)
-		if strings.HasPrefix(trimmed, "!") {
-			return truncStr(strings.TrimSpace(strings.TrimPrefix(trimmed, "!")), 40)
-		}
-		return truncStr(trimmed, 40)
-	case "read_file", "write_file", "edit_file", "grep":
-		parts := strings.SplitN(strings.TrimSpace(input), " ", 2)
-		if len(parts) >= 2 {
-			return truncStr(parts[1], 40)
-		}
-	}
-	return truncStr(input, 40)
-}
-
-func truncStr(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen] + "..."
-}
-
-// truncateOutput keeps the first N lines and shows remaining count.
-func truncateOutput(output string, maxLines int) string {
-	lines := strings.Split(output, "\n")
-	if len(lines) <= maxLines {
-		return output
-	}
-	remaining := len(lines) - maxLines
-	return strings.Join(lines[:maxLines], "\n") + fmt.Sprintf("\n  … +%d lines", remaining)
-}
+// --- tool display helpers live in card.go; workspace-change tracking in changes.go ---
 
 func isTerminal() bool {
 	info, err := os.Stdin.Stat()
@@ -2111,214 +2008,4 @@ func Run(ctx context.Context, runner Runner, manager SessionManager, store Sessi
 	_, err := program.Run()
 	pumpCancel()
 	return err
-}
-
-func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config, input *os.File, output *os.File) error {
-	scanner := bufio.NewScanner(input)
-	fmt.Fprintf(output, "tiny-code line mode (model=%s mode=%s)\n", state.Model, state.Mode)
-	if cfg.APIKey() == "" {
-		fmt.Fprintln(output, "warning: api_key not configured — set it in ~/.tinycode/keys.json or env TINY_CODE_API_KEY")
-	}
-	var pending *tools.PendingWrite
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		if pending != nil {
-			switch strings.ToLower(line) {
-			case "y":
-				if err := applier.ApplyWrite(pending.Path, pending.Content); err != nil {
-					fmt.Fprintf(output, "apply error: %v\n", err)
-					if pending.ToolUseID != "" {
-						state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("error: %v", err), true)
-					}
-				} else {
-					fmt.Fprintln(output, "diff applied")
-					if pending.ToolUseID != "" {
-						state.UpdateToolResult(pending.ToolUseID, "diff applied successfully", false)
-					}
-				}
-				pending = nil
-				// Continue the agent loop for LLM-generated tool calls
-				contPending := runLineModeContinue(ctx, runner, state, manager, applier, output)
-				if contPending != nil {
-					pending = contPending
-				}
-				continue
-			case "n":
-				fmt.Fprintln(output, "diff cancelled")
-				if pending.ToolUseID != "" {
-					state.UpdateToolResult(pending.ToolUseID, "cancelled by user", false)
-					pending = nil
-					contPending := runLineModeContinue(ctx, runner, state, manager, applier, output)
-					if contPending != nil {
-						pending = contPending
-					}
-					continue
-				}
-				pending = nil
-				continue
-			default:
-				fmt.Fprintln(output, "input y or n")
-				continue
-			}
-		}
-
-		// /agent needs config access for listing and switching, which slash
-		// commands don't have — handle it before the generic dispatcher.
-		if strings.HasPrefix(line, "/agent") {
-			arg := strings.TrimSpace(strings.TrimPrefix(line, "/agent"))
-			if arg == "" {
-				for _, def := range cfg.AgentList() {
-					marker := " "
-					if def.Name == cfg.Agent.Name {
-						marker = "*"
-					}
-					desc := ""
-					if def.Description != "" {
-						desc = " — " + def.Description
-					}
-					fmt.Fprintf(output, "%s %s%s\n", marker, def.Name, desc)
-				}
-			} else if cfg.SetAgent(arg) {
-				if err := cfg.SaveConfigToDisk(); err != nil {
-					fmt.Fprintf(output, "save agent error: %v\n", err)
-				} else {
-					fmt.Fprintf(output, "agent switched to %s\n", arg)
-				}
-			} else {
-				fmt.Fprintf(output, "unknown agent: %s\n", arg)
-			}
-			continue
-		}
-
-		result := slash.Handle(line, state.Mode)
-		if result.Handled {
-			fmt.Fprintln(output, result.Output)
-			if strings.HasPrefix(line, "/mode ") {
-				newMode := strings.TrimSpace(strings.TrimPrefix(line, "/mode "))
-				parsed := safety.ParseMode(newMode)
-				state.Mode = string(parsed)
-				// Keep the safety checker in sync — state.Mode is display-only.
-				if setter, ok := applier.(ModeSetter); ok {
-					setter.SetMode(string(parsed))
-				}
-				_ = manager.UpdateMode(string(parsed))
-			}
-			if line == "/clear" {
-				_ = manager.ClearCurrent()
-			}
-			if line == "/new" {
-				_, _ = manager.NewSession(state.Mode, state.Model, state.Workspace)
-			}
-			if result.Exit {
-				return nil
-			}
-			if result.Action == slash.ActionSubmitPrompt {
-				// /init: run the generated prompt through the agent below,
-				// like a normal user turn.
-				if mode := state.Mode; mode == "read" || mode == "plan" {
-					fmt.Fprintf(output, "note: current mode is %s — switch with /mode write so AGENTS.md can be saved\n", mode)
-				}
-				line = result.Data
-			} else if result.Action == slash.ActionCompact {
-				before := len(state.Messages)
-				summary, err := runner.Compact(ctx, state)
-				if err != nil {
-					fmt.Fprintf(output, "error: %v\n", err)
-				} else {
-					_ = manager.AppendLine(session.Line{Type: "compact", Content: summary})
-					fmt.Fprintf(output, "compacted %d messages into a summary:\n%s\n", before, summary)
-				}
-				continue
-			} else if result.Action == slash.ActionEditMemory {
-				fmt.Fprintf(output, "opening an editor is not supported in line mode — edit %s directly\n", result.Data)
-				continue
-			} else {
-				continue
-			}
-		}
-
-		var lastPending *tools.PendingWrite
-		err := runner.Run(ctx, state, line, func(call agent.ToolCall) {
-			fmt.Fprintf(output, "[tool] %s (%s)\n", call.Name, call.Duration)
-			_ = manager.AppendLine(session.Line{
-				Type:       "tool",
-				ToolName:   call.Name,
-				Duration:   call.Duration.String(),
-				ToolOutput: call.Output,
-			})
-			if call.Pending != nil {
-				if call.Pending.IsNew || state.Mode == "bypass" {
-					if err := applier.ApplyWrite(call.Pending.Path, call.Pending.Content); err != nil {
-						fmt.Fprintf(output, "create error: %v\n", err)
-					} else {
-						fmt.Fprintf(output, "wrote: %s\n", call.Pending.Path)
-					}
-				} else {
-					lastPending = call.Pending
-				}
-			}
-		}, func(chunk string) error {
-			// Line mode prints raw output; skip control-prefixed chunks (thinking
-			// and sub-agent replay markers meant for the TUI) to keep pipes clean.
-			if strings.HasPrefix(chunk, "\x00thinking:") || strings.HasPrefix(chunk, "\x00subagent:") {
-				return nil
-			}
-			fmt.Fprint(output, chunk)
-			return nil
-		})
-		if err != nil {
-			fmt.Fprintf(output, "error: %v\n", err)
-			continue
-		}
-		fmt.Fprintln(output)
-		if lastPending != nil {
-			pending = lastPending
-			fmt.Fprintln(output, pending.Diff)
-			fmt.Fprintln(output, "apply diff? [Y] apply  [N] cancel")
-		}
-	}
-	return scanner.Err()
-}
-
-// runLineModeContinue continues the agent loop after resolving a pending write in line mode.
-func runLineModeContinue(ctx context.Context, runner Runner, state *session.State, manager SessionManager, applier FileApplier, output *os.File) *tools.PendingWrite {
-	var lastPending *tools.PendingWrite
-	err := runner.Continue(ctx, state, func(call agent.ToolCall) {
-		fmt.Fprintf(output, "[tool] %s (%s)\n", call.Name, call.Duration)
-		_ = manager.AppendLine(session.Line{
-			Type:       "tool",
-			ToolName:   call.Name,
-			Duration:   call.Duration.String(),
-			ToolOutput: call.Output,
-		})
-		if call.Pending != nil {
-			if call.Pending.IsNew || state.Mode == "bypass" {
-				if err := applier.ApplyWrite(call.Pending.Path, call.Pending.Content); err != nil {
-					fmt.Fprintf(output, "create error: %v\n", err)
-				} else {
-					fmt.Fprintf(output, "wrote: %s\n", call.Pending.Path)
-				}
-			} else {
-				lastPending = call.Pending
-			}
-		}
-	}, func(chunk string) error {
-		if strings.HasPrefix(chunk, "\x00thinking:") || strings.HasPrefix(chunk, "\x00subagent:") {
-			return nil
-		}
-		fmt.Fprint(output, chunk)
-		return nil
-	})
-	if err != nil {
-		fmt.Fprintf(output, "error: %v\n", err)
-	}
-	fmt.Fprintln(output)
-	if lastPending != nil {
-		fmt.Fprintln(output, lastPending.Diff)
-		fmt.Fprintln(output, "apply diff? [Y] apply  [N] cancel")
-	}
-	return lastPending
 }

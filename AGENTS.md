@@ -40,7 +40,7 @@ cp configs/config.example.json configs/config.json
 ```
 cmd/tiny-code/main.go      → 入口，cli.Parse → app.Bootstrap → tui.Run
 internal/app/app.go        → 组装 Runtime（config, logger, session, agent, tools, skill, mcp）
-internal/tui/tui.go        → Bubble Tea TUI 主循环
+internal/tui/tui.go        → Bubble Tea TUI 主循环（render.go 共享会话渲染，card.go 工具/文件卡片，changes.go 工作区变更卡，linemode.go 无 TTY 行模式）
 internal/agent/agent.go    → LLM agent 编排（含 /compact 用的 Compact）
 internal/llm/              → provider 客户端（anthropic.go, openai.go）
 internal/tools/            → file, shell, subAgent, skill, MCP 适配工具 + 注册表
