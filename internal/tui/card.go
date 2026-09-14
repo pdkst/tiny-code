@@ -36,7 +36,11 @@ type toolCard struct {
 	Expanded bool
 	// Replay marks a sub_agent run whose replay pane opens on click.
 	Replay bool
-	Width  int
+	// FileView marks a read/write/edit card: always collapsed, header shows
+	// the filename plus a line count or +/- diffstat, and clicking opens the
+	// floating file viewer instead of expanding output in place.
+	FileView bool
+	Width    int
 }
 
 var (
@@ -72,9 +76,15 @@ func toolIcon(name string) string {
 	}
 }
 
+// isFileTool reports whether name is one of the file-content tools whose
+// cards render compact (filename + stats) and open the floating file viewer.
+func isFileTool(name string) bool {
+	return name == "read_file" || name == "write_file" || name == "edit_file"
+}
+
 func (c toolCard) View() string {
 	header := c.headerRow(max(20, c.Width))
-	if !c.Expanded {
+	if !c.Expanded || c.FileView {
 		return header
 	}
 	body := c.bodyLines(max(20, c.Width-6))
@@ -103,7 +113,9 @@ func (c toolCard) headerRow(width int) string {
 		left += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("7")).Render(truncateToWidth(summary, max(10, width/2)))
 	}
 	right := ""
-	if output := strings.TrimRight(c.Output, "\n"); output != "" {
+	if c.FileView {
+		right = styleHint.Render("▸ "+fileToolStats(c.Name, c.Output)) + " "
+	} else if output := strings.TrimRight(c.Output, "\n"); output != "" {
 		chevron := "▾"
 		if !c.Expanded {
 			chevron = "▸ " + fmt.Sprintf("%d lines", len(strings.Split(output, "\n")))
@@ -268,6 +280,23 @@ func diffStats(diff string) (added, deleted int) {
 		}
 	}
 	return added, deleted
+}
+
+// fileToolStats builds the compact header tail for file tool cards: read_file
+// shows how many lines came back, write/edit show a colored +/- diffstat of
+// the preview diff.
+func fileToolStats(name, output string) string {
+	if name == "read_file" {
+		n := 0
+		if output != "" {
+			n = len(strings.Split(strings.TrimRight(output, "\n"), "\n"))
+		}
+		return fmt.Sprintf("%d lines", n)
+	}
+	added, deleted := diffStats(output)
+	addedPart := lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render(fmt.Sprintf("+%d", added))
+	deletedPart := lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(fmt.Sprintf("−%d", deleted))
+	return addedPart + " " + deletedPart
 }
 
 // pendingPathFromDiff recovers the changed file path from a unified diff

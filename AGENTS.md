@@ -40,7 +40,7 @@ cp configs/config.example.json configs/config.json
 ```
 cmd/tiny-code/main.go      → 入口，cli.Parse → app.Bootstrap → tui.Run
 internal/app/app.go        → 组装 Runtime（config, logger, session, agent, tools, skill, mcp）
-internal/tui/tui.go        → Bubble Tea TUI 主循环（render.go 共享会话渲染，card.go 工具/文件卡片，changes.go 工作区变更卡，linemode.go 无 TTY 行模式）
+internal/tui/tui.go        → Bubble Tea TUI 主循环（render.go 共享会话渲染，card.go 工具/文件卡片，changes.go 工作区变更卡，float.go 右侧悬浮窗，linemode.go 无 TTY 行模式）
 internal/agent/agent.go    → LLM agent 编排（含 /compact 用的 Compact）
 internal/llm/              → provider 客户端（anthropic.go, openai.go）
 internal/tools/            → file, shell, subAgent, skill, MCP 适配工具 + 注册表
@@ -58,6 +58,7 @@ pkg/types/version.go       → 版本号
 ## 关键约定
 
 - **模式**：`read`（默认）→ `write` → `plan` → `bypass`，Shift+Tab 切换，`!` 前缀执行 shell
+- **悬浮窗**：`read_file`/`write_file`/`edit_file` 卡片固定单行（文件名 + 行数或 ±增删），点击（或空输入按 Enter）在右侧打开悬浮窗看内容/差异；sub-agent 回放同样走悬浮窗，两者互斥，Esc 或再点一次关闭；窗体逐行覆盖合成（float.go overlayRight），主 viewport 始终全宽、开关不重排不滚动
 - **Agent 人设**：`/agent` 打开切换列表（或 `/agent <name>` 直接切换），定义存于 `~/.tinycode/agents.json`，当前选择随 config.json 持久化；sub_agent 工具以只读工具集在隔离上下文中执行委派任务
 - **AGENTS.md**：`<项目根>/AGENTS.md`（项目级）+ `~/.tinycode/AGENTS.md`（用户全局）每轮注入系统提示，改动即时生效；`/init` 让模型分析代码库生成/改进项目级文件（需 write 模式），`/memory` 查看、`/memory open` 用 $EDITOR 编辑
 - **会话压缩**：`/compact` 用 agent.Compact 把整段历史总结成一条 user 摘要消息（无工具调用）；显示层记为 `compact` 类型行，重新加载会话时 LinesToMessages 会还原为摘要

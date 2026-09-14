@@ -167,6 +167,7 @@ func renderConversation(v convView) string {
 			appendContent(whiteDot + " " + assistantStyle.Render(rendered))
 		case "tool":
 			gap()
+			fileView := isFileTool(line.ToolName) && !line.Failed
 			card := toolCard{
 				Name:     line.ToolName,
 				Input:    line.ToolInput,
@@ -175,13 +176,18 @@ func renderConversation(v convView) string {
 				Failed:   line.Failed,
 				Expanded: v.expandedTools[i],
 				Replay:   v.subAgentLines[i] != "",
+				FileView: fileView,
 				Width:    vw,
 			}.View()
-			// The whole card is clickable (expand/collapse, or open the
-			// sub-agent pane); register every row it occupies.
+			// The whole card is clickable (expand/collapse, open the sub-agent
+			// pane, or open the floating file viewer); register every row it
+			// occupies.
 			target := toggleLine{kind: "tool", lineIndex: i}
-			if v.subAgentLines[i] != "" {
+			switch {
+			case v.subAgentLines[i] != "":
 				target = toggleLine{kind: "subagent", lineIndex: i}
+			case fileView:
+				target = toggleLine{kind: "fileview", lineIndex: i}
 			}
 			if v.targets != nil {
 				for r := 0; r < rowsOf(card); r++ {

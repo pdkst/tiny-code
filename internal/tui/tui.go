@@ -155,10 +155,13 @@ type Model struct {
 	lastViewport string
 	// Pending write overlay
 	pendingIndex int
-	// Sub-agent panes: replay of each delegated run, shown on the right side
+	// Floating panes over the right side of the terminal: sub-agent replays
+	// (one per delegated run) and the file viewer opened from file tool cards.
+	// Panes hover above the conversation; the main viewport keeps full width.
 	subPanes       map[string]*subAgentPane
 	subAgentByLine map[int]string // session line index -> sub-agent pane id
 	activeSub      string         // pane id currently displayed ("" = none)
+	fileView       *fileViewPane  // file tool viewer ("" activeSub equivalent)
 	// Workspace changes observed during the current agent turn, summarized in
 	// a card when the run finishes.
 	turnChanges   []changeEntry
@@ -493,17 +496,12 @@ func (m *Model) resetTurnChanges() {
 	m.turnChangeIdx = make(map[string]int)
 }
 
-// --- sub-agent panes & layout ---
+// --- floating panes & layout ---
 
-// subPaneWidth is the terminal width reserved for the sub-agent replay pane.
-func (m *Model) subPaneWidth() int {
-	return max(40, m.width*2/5)
-}
-
-// applyLayout sizes the main viewport (and the active sub-agent pane) for the
-// current terminal size and pane state, then repaints both. The user's scroll
-// position survives the relayout — opening a pane while reading history must
-// not yank the view to the bottom.
+// applyLayout sizes the main viewport for the current terminal size, then
+// repaints it and any open floating pane. Floating panes hover above the
+// conversation, so the viewport width never depends on pane state — opening
+// or closing one must not reflow or rescroll the chat.
 func (m *Model) applyLayout() {
 	if m.width <= 0 {
 		return
@@ -511,9 +509,6 @@ func (m *Model) applyLayout() {
 	prevYOffset := m.viewport.YOffset
 	wasAtBottom := m.viewport.AtBottom()
 	vpW := m.width - 4
-	if m.activeSub != "" {
-		vpW = m.width - m.subPaneWidth() - 4
-	}
 	vpH := max(5, m.height-statusBarHeight-inputBoxHeight)
 	m.viewport = viewport.New(max(20, vpW), vpH)
 	m.md = mdState{} // width changed: invalidate markdown cache
@@ -525,10 +520,7 @@ func (m *Model) applyLayout() {
 	} else {
 		m.viewport.SetYOffset(prevYOffset)
 	}
-	if pane := m.activePane(); pane != nil {
-		pane.vp = viewport.New(max(20, m.subPaneWidth()-4), max(4, vpH-1))
-		pane.repaint(max(20, m.subPaneWidth()-4), true)
-	}
+	m.layoutPanes()
 }
 
 func (m *Model) activePane() *subAgentPane {
@@ -541,15 +533,17 @@ func (m *Model) activePane() *subAgentPane {
 // toggleSubPane opens/closes the replay pane for a sub-agent run. Clicking a
 // different sub_agent line switches panes.
 func (m *Model) toggleSubPane(id string) {
-	if pane := m.subPanes[id]; pane == nil {
+	pane := m.subPanes[id]
+	if pane == nil {
 		return
 	}
 	if m.activeSub == id {
 		m.activeSub = ""
-	} else {
-		m.activeSub = id
+		return
 	}
-	m.applyLayout()
+	m.activeSub = id
+	m.fileView = nil // floating panes are mutually exclusive
+	m.ensureSubPaneLayout(pane)
 }
 
 // applySubAgentEvent folds a streamed sub-agent progress event into its pane.
@@ -559,15 +553,15 @@ func (m *Model) applySubAgentEvent(ev subAgentEvent) {
 		pane = newSubAgentPane(ev.ID, ev.Task)
 		m.subPanes[ev.ID] = pane
 	}
-	width := max(20, m.subPaneWidth()-4)
+	width := max(20, m.floatPaneWidth()-4)
 	pane.applyEvent(width, ev)
 	// Newly opened pane may not have a viewport yet (if it was never shown
-	// the pane is rendered lazily on open via applyLayout).
+	// the pane is rendered lazily on open via ensureSubPaneLayout).
 }
 
 // finishSubPanes stops all panes after a run ends.
 func (m *Model) finishSubPanes() {
-	width := max(20, m.subPaneWidth()-4)
+	width := max(20, m.floatPaneWidth()-4)
 	for _, pane := range m.subPanes {
 		if pane.running {
 			pane.finalize()
@@ -582,31 +576,8 @@ func (m *Model) clearSubPanes() {
 	m.subPanes = make(map[string]*subAgentPane)
 	m.subAgentByLine = make(map[int]string)
 	m.activeSub = ""
+	m.fileView = nil
 	m.resetTurnChanges()
-}
-
-// renderSubPane renders the active sub-agent pane block (header + replay).
-func (m *Model) renderSubPane() string {
-	pane := m.activePane()
-	if pane == nil {
-		return ""
-	}
-	title := truncateToWidth("sub-agent: "+pane.task, m.subPaneWidth()-6)
-	state := "running"
-	if !pane.running {
-		state = "done"
-	}
-	header := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("15")).
-		Background(lipgloss.Color("62")).
-		Padding(0, 1).
-		Width(m.subPaneWidth()).
-		Render(fmt.Sprintf("%s (%s, click sub_agent line to close)", title, state))
-	bodyStyle := lipgloss.NewStyle().
-		Border(lipgloss.NormalBorder(), false, true, false, true).
-		BorderForeground(lipgloss.Color("62"))
-	body := bodyStyle.Render(pane.vp.View())
-	return header + "\n" + body
 }
 
 // revealPos advances a typewriter offset through s, adaptively: the reveal
@@ -902,6 +873,10 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.closeSlashCompletion()
 			return m, nil
 		}
+		if m.floatOpen() {
+			m.closeFloatPanes()
+			return m, nil
+		}
 	case tea.KeyUp:
 		m.viewport.LineUp(1)
 		return m, nil
@@ -1037,10 +1012,14 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 			}
-			// Then try tool expansion
+			// Then try tool expansion (file tools open the floating viewer)
 			for i := len(lines) - 1; i >= 0; i-- {
 				if lines[i].Type == "tool" {
-					m.expandedTools[i] = !m.expandedTools[i]
+					if isFileTool(lines[i].ToolName) && !lines[i].Failed {
+						m.openFileView(i)
+					} else {
+						m.expandedTools[i] = !m.expandedTools[i]
+					}
 					m.updateViewportStreaming()
 					return m, nil
 				}
@@ -1072,9 +1051,10 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 // --- mouse handling ---
 
 // handleMouse routes mouse input: wheel scrolls the pane under the cursor
-// (main chat or sub-agent pane), and clicks toggle collapsible blocks —
-// thinking, tool output, or a sub_agent line which opens/closes its replay
-// pane on the right side.
+// (main chat or floating pane), and clicks toggle collapsible blocks —
+// thinking, tool output, a sub_agent line which opens/closes its floating
+// replay pane, or a file tool card which opens/closes the floating file
+// viewer.
 func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if !m.mouseEnabled {
 		return m, nil
@@ -1096,8 +1076,14 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if m.overlay != overlayNone {
 		return m, nil
 	}
-	// Clicks right of the main viewport belong to the sub-agent pane.
-	if pane := m.activePane(); pane != nil && msg.X >= m.width-m.subPaneWidth() {
+	// Clicks right of the main viewport belong to the floating pane. The file
+	// viewer has no inner toggles (its rows are plain content), so clicks are
+	// only meaningful in a sub-agent replay pane.
+	if m.floatOpen() && msg.X >= m.width-m.floatPaneWidth() {
+		pane := m.activePane()
+		if pane == nil {
+			return m, nil
+		}
 		vr := msg.Y - 2 // status bar + pane header
 		if vr < 0 || vr >= pane.vp.Height {
 			return m, nil
@@ -1141,19 +1127,32 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.toggleSubPane(id)
 			return m, nil
 		}
+	case "fileview":
+		m.openFileView(target.lineIndex)
+		return m, nil
 	}
 	m.updateViewportStreaming()
 	return m, nil
 }
 
-// scrollAt scrolls the main viewport or the sub-agent pane depending on which
+// scrollAt scrolls the main viewport or the floating pane depending on which
 // half of the terminal the wheel event landed in.
 func (m *Model) scrollAt(x, lines int) {
-	if pane := m.activePane(); pane != nil && x >= m.width-m.subPaneWidth() {
-		if lines < 0 {
-			pane.vp.LineUp(-lines)
-		} else {
-			pane.vp.LineDown(lines)
+	if m.floatOpen() && x >= m.width-m.floatPaneWidth() {
+		if fv := m.fileView; fv != nil {
+			if lines < 0 {
+				fv.vp.LineUp(-lines)
+			} else {
+				fv.vp.LineDown(lines)
+			}
+			return
+		}
+		if pane := m.activePane(); pane != nil {
+			if lines < 0 {
+				pane.vp.LineUp(-lines)
+			} else {
+				pane.vp.LineDown(lines)
+			}
 		}
 		return
 	}
@@ -1819,8 +1818,9 @@ func (m Model) View() string {
 		Border(lipgloss.NormalBorder(), false, true, false, true).
 		BorderForeground(lipgloss.Color("62"))
 	body := bodyStyle.Render(m.viewport.View())
-	if pane := m.renderSubPane(); pane != "" {
-		body = lipgloss.JoinHorizontal(lipgloss.Top, body, pane)
+	// Floating pane hovers over the right side: overlay instead of reflow.
+	if block, w := m.renderFloatPane(); block != "" {
+		body = overlayRight(body, block, m.width, w)
 	}
 
 	completion := m.renderSlashCompletion()

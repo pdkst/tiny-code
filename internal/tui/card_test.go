@@ -100,14 +100,14 @@ func TestToolCardClickTogglesExpansion(t *testing.T) {
 	model := newTestModel(t)
 	model.appendLine(session.Line{
 		Type:       "tool",
-		ToolName:   "read_file",
-		ToolInput:  `{"path":"a.go"}`,
+		ToolName:   "run_shell",
+		ToolInput:  `{"command":"ls"}`,
 		ToolOutput: "l1\nl2\nl3\nl4\nl5\nl6\nl7",
 	})
 	content := model.renderLines()
 	row := -1
 	for i, l := range strings.Split(content, "\n") {
-		if strings.Contains(l, "read_file") {
+		if strings.Contains(l, "run_shell") {
 			row = i
 			break
 		}
