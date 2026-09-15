@@ -34,11 +34,17 @@ type toolCard struct {
 	Duration string
 	Failed   bool
 	Expanded bool
+	// Running marks a sub_agent dispatch whose run is still streaming: the
+	// header shows a live ⟳ status with Elapsed instead of the final ✓.
+	Running bool
+	// Elapsed is the running run's live duration (ticked by renderTick).
+	Elapsed time.Duration
 	// Replay marks a sub_agent run whose replay pane opens on click.
 	Replay bool
-	// FileView marks a read/write/edit card: always collapsed, header shows
-	// the filename plus a line count or +/- diffstat, and clicking opens the
-	// floating file viewer instead of expanding output in place.
+	// FileView marks a read/write/edit card: the header shows the filename
+	// plus a line count or +/- diffstat, the filename zone opens the floating
+	// file viewer, and clicking the rest of the card expands/collapses the
+	// output in place like any other tool.
 	FileView bool
 	Width    int
 }
@@ -82,9 +88,47 @@ func isFileTool(name string) bool {
 	return name == "read_file" || name == "write_file" || name == "edit_file"
 }
 
+// toolVerb maps well-known tool names to short zcode-style verbs for the
+// card header; unknown tools (MCP, skills) keep their raw name so the
+// identifier stays visible.
+func toolVerb(name string) string {
+	switch name {
+	case "run_shell":
+		return "终端"
+	case "read_file":
+		return "读取"
+	case "write_file":
+		return "写入"
+	case "edit_file":
+		return "编辑"
+	case "grep":
+		return "搜索"
+	case "glob":
+		return "通配"
+	case "list_files":
+		return "列目录"
+	case "mkdir":
+		return "建目录"
+	case "move":
+		return "移动"
+	case "delete":
+		return "删除"
+	case "web_fetch":
+		return "网页"
+	case "todo_write":
+		return "待办"
+	case "sub_agent":
+		return "子任务"
+	case "skill":
+		return "技能"
+	default:
+		return name
+	}
+}
+
 func (c toolCard) View() string {
 	header := c.headerRow(max(20, c.Width))
-	if !c.Expanded || c.FileView {
+	if !c.Expanded {
 		return header
 	}
 	body := c.bodyLines(max(20, c.Width-6))
@@ -101,24 +145,53 @@ func (c toolCard) View() string {
 	return header + "\n" + box
 }
 
-// headerRow builds the always-visible borderless first row: icon name(summary)
-// ······ status duration chevron/line-hint.
-func (c toolCard) headerRow(width int) string {
+// leftRegion builds the icon + verb + input-summary prefix of the header row.
+func (c toolCard) leftRegion() string {
 	nameStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("15"))
 	if c.Failed {
 		nameStyle = nameStyle.Foreground(lipgloss.Color("9"))
 	}
-	left := nameStyle.Render(fmt.Sprintf("%s %s", toolIcon(c.Name), c.Name))
+	left := nameStyle.Render(fmt.Sprintf("%s %s", toolIcon(c.Name), toolVerb(c.Name)))
 	if summary := toolInputSummary(c.Name, c.Input); summary != "" {
-		left += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("7")).Render(truncateToWidth(summary, max(10, width/2)))
+		left += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("7")).Render(truncateToWidth(summary, max(10, c.Width/2)))
 	}
+	return left
+}
+
+// headerSplitWidth reports the display width of the header's filename zone.
+// For file tool cards this zone is the floating-viewer click target; the rest
+// of the row toggles inline expansion. -1 for cards without a split.
+func (c toolCard) headerSplitWidth() int {
+	if !c.FileView {
+		return -1
+	}
+	return lipgloss.Width(c.leftRegion())
+}
+
+// headerRow builds the always-visible borderless first row: icon name(summary)
+// ······ status duration chevron/line-hint.
+func (c toolCard) headerRow(width int) string {
+	left := c.leftRegion()
 	right := ""
-	if c.FileView {
-		right = styleHint.Render("▸ "+fileToolStats(c.Name, c.Output)) + " "
+	if c.Running {
+		// Live dispatch: elapsed replaces the final status; a hint marks the
+		// clickable live pane.
+		elapsed := ""
+		if c.Elapsed > 0 {
+			elapsed = " " + shortDuration(c.Elapsed.Round(time.Second).String())
+		}
+		right = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("⟳ 运行中"+elapsed) + " " +
+			lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("⤢ 实时") + " "
+	} else if c.FileView {
+		if c.Expanded {
+			right = styleHint.Render("▾") + " "
+		} else {
+			right = styleHint.Render("▸ "+fileToolStats(c.Name, c.Output)) + " "
+		}
 	} else if output := strings.TrimRight(c.Output, "\n"); output != "" {
 		chevron := "▾"
 		if !c.Expanded {
-			chevron = "▸ " + fmt.Sprintf("%d lines", len(strings.Split(output, "\n")))
+			chevron = "▸ " + fmt.Sprintf("%d 行", len(strings.Split(output, "\n")))
 		}
 		right = lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render(chevron)
 		right += " "
@@ -129,12 +202,14 @@ func (c toolCard) headerRow(width int) string {
 		status = "✕"
 		statusStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 	}
-	right += statusStyle.Render(status)
+	if !c.Running {
+		right += statusStyle.Render(status)
+	}
 	if d := shortDuration(c.Duration); d != "" {
 		right += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render(d)
 	}
-	if c.Replay {
-		right += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("⤢ replay")
+	if c.Replay && !c.Running {
+		right += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("⤢ 回放")
 	}
 	return lipgloss.NewStyle().MaxWidth(c.Width).Render(joinHeaderRow(left, right, width))
 }
@@ -291,7 +366,7 @@ func fileToolStats(name, output string) string {
 		if output != "" {
 			n = len(strings.Split(strings.TrimRight(output, "\n"), "\n"))
 		}
-		return fmt.Sprintf("%d lines", n)
+		return fmt.Sprintf("%d 行", n)
 	}
 	added, deleted := diffStats(output)
 	addedPart := lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render(fmt.Sprintf("+%d", added))
@@ -432,5 +507,5 @@ func truncateOutput(output string, maxLines int) string {
 		return output
 	}
 	remaining := len(lines) - maxLines
-	return strings.Join(lines[:maxLines], "\n") + fmt.Sprintf("\n  … +%d lines", remaining)
+	return strings.Join(lines[:maxLines], "\n") + fmt.Sprintf("\n  … 还有 %d 行", remaining)
 }

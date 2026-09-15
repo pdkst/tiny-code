@@ -45,10 +45,10 @@ func TestOverlayRightKeepsStyledRowsVisible(t *testing.T) {
 }
 
 func TestFileToolStats(t *testing.T) {
-	if got := fileToolStats("read_file", "a\nb\nc"); got != "3 lines" {
+	if got := fileToolStats("read_file", "a\nb\nc"); got != "3 行" {
 		t.Fatalf("read stats = %q", got)
 	}
-	if got := fileToolStats("read_file", ""); got != "0 lines" {
+	if got := fileToolStats("read_file", ""); got != "0 行" {
 		t.Fatalf("empty read stats = %q", got)
 	}
 	stats := fileToolStats("write_file", "--- a.go\n+++ a.go\n 1 ctx\n-1 old\n+1 new\n+2 new2")
@@ -57,21 +57,33 @@ func TestFileToolStats(t *testing.T) {
 	}
 }
 
-func TestFileToolCardStaysCompact(t *testing.T) {
+func TestFileToolCardCompactHeaderAndExpansion(t *testing.T) {
 	card := toolCard{
 		Name:     "write_file",
 		Input:    `{"path":"a.go","content":"x"}`,
 		Output:   "--- a.go\n+++ a.go\n+1 x",
-		Expanded: true, // must be ignored for file tools
 		FileView: true,
 		Width:    60,
 	}
-	view := card.View()
-	if strings.Contains(view, "\n") {
-		t.Fatalf("file card must stay collapsed, got:\n%s", view)
-	}
-	if !strings.Contains(view, "a.go") || !strings.Contains(view, "+1") {
+	if view := card.View(); strings.Contains(view, "\n") {
+		t.Fatalf("collapsed file card must be a single row, got:\n%s", view)
+	} else if !strings.Contains(view, "a.go") || !strings.Contains(view, "+1") {
 		t.Fatalf("card missing filename or stats: %q", view)
+	}
+	// File cards still expand in place like any other tool.
+	card.Expanded = true
+	view := card.View()
+	if strings.Count(view, "\n") < 1 {
+		t.Fatalf("expanded file card should show its body:\n%s", view)
+	}
+	if !strings.Contains(view, "+1 x") {
+		t.Fatalf("expanded card missing diff body:\n%s", view)
+	}
+	if card.headerSplitWidth() <= 0 {
+		t.Fatalf("file card should expose a filename split, got %d", card.headerSplitWidth())
+	}
+	if got := (toolCard{Name: "run_shell", Width: 60}).headerSplitWidth(); got != -1 {
+		t.Fatalf("non-file card should have no split, got %d", got)
 	}
 }
 
@@ -122,7 +134,7 @@ func TestFileToolClickOpensFloatingViewer(t *testing.T) {
 	content := model.renderLines()
 	row := -1
 	for i, l := range strings.Split(content, "\n") {
-		if strings.Contains(l, "write_file") {
+		if strings.Contains(l, "写入") {
 			row = i
 		}
 	}
@@ -141,11 +153,65 @@ func TestFileToolClickOpensFloatingViewer(t *testing.T) {
 	if !strings.Contains(view, "a.go") || !strings.Contains(view, "+1 x") {
 		t.Fatal("floating viewer content missing from view")
 	}
-	// Second click on the same card closes it.
+	// Second click on the filename zone closes it.
 	updated, _ = model.Update(mouseClickAt(2, row+1))
 	model = updated.(Model)
 	if model.fileView != nil {
 		t.Fatal("file viewer should be closed after second click")
+	}
+}
+
+// TestFileToolClickZones verifies the split click behavior on a file tool
+// card: the filename zone opens the floating viewer, the rest of the header
+// (and any expanded body row) toggles the in-place expansion.
+func TestFileToolClickZones(t *testing.T) {
+	model := newTestModel(t)
+	updated, _ := model.Update(toolMsg{call: agent.ToolCall{
+		Name: "edit_file", Input: `{"path":"a.go"}`,
+		Output: "--- a.go\n+++ a.go\n-1 old\n+1 new", Succeeded: true,
+	}})
+	model = updated.(Model)
+	content := model.renderLines()
+	row := -1
+	split := -1
+	for i, l := range strings.Split(content, "\n") {
+		if strings.Contains(l, "编辑") {
+			row = i
+		}
+	}
+	if row < 0 {
+		t.Fatalf("file card not rendered:\n%s", content)
+	}
+	for _, tgt := range model.toggleTargets {
+		if tgt.kind == "fileview" {
+			split = tgt.splitX
+		}
+	}
+	if split <= 0 {
+		t.Fatalf("fileview target missing or split not set: %v", model.toggleTargets)
+	}
+	// Click right of the filename zone: inline expansion toggles.
+	updated, _ = model.Update(mouseClickAt(split+5, row+1))
+	model = updated.(Model)
+	if !model.expandedTools[0] {
+		t.Fatal("clicking right of the filename should expand the card in place")
+	}
+	if !strings.Contains(model.renderLines(), "-1 old") {
+		t.Fatal("expanded card should show the diff body")
+	}
+	// Expanded body rows collapse on click.
+	bodyRow := row + 1
+	updated, _ = model.Update(mouseClickAt(2, bodyRow+1))
+	model = updated.(Model)
+	if model.expandedTools[0] {
+		t.Fatal("clicking an expanded body row should collapse the card")
+	}
+	// Clicking the filename zone still opens the viewer.
+	updated, _ = model.Update(mouseClickAt(2, row+1))
+	model = updated.(Model)
+	if model.fileView == nil || model.expandedTools[0] {
+		t.Fatalf("filename click should open the viewer, fileView=%v expanded=%v",
+			model.fileView, model.expandedTools[0])
 	}
 }
 

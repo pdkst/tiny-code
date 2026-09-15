@@ -18,7 +18,7 @@ func TestToolCardRendersHeaderAndBody(t *testing.T) {
 		Width:    60,
 	}.View()
 	// Collapsed: borderless header row only; results stay hidden.
-	for _, want := range []string{"⚡ run_shell", "git status", "2 lines", "1.5s"} {
+	for _, want := range []string{"⚡ 终端", "git status", "2 行", "1.5s"} {
 		if !strings.Contains(card, want) {
 			t.Errorf("card missing %q:\n%s", want, card)
 		}
@@ -36,7 +36,7 @@ func TestToolCardRendersHeaderAndBody(t *testing.T) {
 		Expanded: true,
 		Width:    60,
 	}.View()
-	for _, want := range []string{"⚡ run_shell", "⎿ M README.md", "╭", "╰"} {
+	for _, want := range []string{"⚡ 终端", "⎿ M README.md", "╭", "╰"} {
 		if !strings.Contains(expanded, want) {
 			t.Errorf("expanded card missing %q:\n%s", want, expanded)
 		}
@@ -46,7 +46,7 @@ func TestToolCardRendersHeaderAndBody(t *testing.T) {
 func TestToolCardCollapsedShowsExpandHint(t *testing.T) {
 	output := "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8"
 	card := toolCard{Name: "read_file", Output: output, Width: 60}.View()
-	if !strings.Contains(card, "8 lines") {
+	if !strings.Contains(card, "8 行") {
 		t.Errorf("collapsed card should show hidden-line count:\n%s", card)
 	}
 	if strings.Contains(card, "l7") || strings.Contains(card, "l1") {
@@ -107,7 +107,7 @@ func TestToolCardClickTogglesExpansion(t *testing.T) {
 	content := model.renderLines()
 	row := -1
 	for i, l := range strings.Split(content, "\n") {
-		if strings.Contains(l, "run_shell") {
+		if strings.Contains(l, "终端") {
 			row = i
 			break
 		}
@@ -115,7 +115,7 @@ func TestToolCardClickTogglesExpansion(t *testing.T) {
 	if row < 0 {
 		t.Fatalf("tool card not rendered:\n%s", content)
 	}
-	if !strings.Contains(content, "7 lines") {
+	if !strings.Contains(content, "7 行") {
 		t.Fatalf("collapsed card should hide tail lines:\n%s", content)
 	}
 	updated, _ := model.Update(mouseClickAt(2, row+1))

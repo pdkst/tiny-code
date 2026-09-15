@@ -92,14 +92,14 @@ func (m *Model) closeFloatPanes() {
 // block of exact floatPaneWidth-wide rows, ready for overlayRight.
 func (m Model) renderFloatPane() (string, int) {
 	if m.fileView != nil {
-		return m.floatPaneBlock("▤ "+m.fileView.path, "esc close", m.fileView.vp)
+		return m.floatPaneBlock("▤ "+m.fileView.path, "esc 关闭", m.fileView.vp)
 	}
 	if pane := m.activePane(); pane != nil {
-		state := "running"
+		state := "运行中"
 		if !pane.running {
-			state = "done"
+			state = "已完成"
 		}
-		return m.floatPaneBlock("◈ sub-agent: "+pane.task, state, pane.vp)
+		return m.floatPaneBlock("◈ 子任务: "+pane.task, state, pane.vp)
 	}
 	return "", 0
 }

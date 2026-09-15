@@ -43,7 +43,7 @@ func TestWorkspaceChangesSummarizedAfterDone(t *testing.T) {
 	}
 	// The card must render with both entries.
 	content := model.renderLines()
-	if !strings.Contains(content, "workspace changes") || !strings.Contains(content, "2 files") {
+	if !strings.Contains(content, "工作区变更") || !strings.Contains(content, "2 个文件") {
 		t.Fatalf("changes card not rendered:\n%s", content)
 	}
 	if !strings.Contains(content, "→ new.txt") {
@@ -185,7 +185,7 @@ func TestExpandedToolOutputCapped(t *testing.T) {
 	if strings.Count(card, "output line") > maxToolOutputLines {
 		t.Fatalf("expanded output not capped at %d lines", maxToolOutputLines)
 	}
-	if !strings.Contains(card, "+600 lines") {
+	if !strings.Contains(card, "还有 600 行") {
 		t.Fatalf("expected an overflow hint:\n%.400s", cardTail(card, 400))
 	}
 }
@@ -197,13 +197,29 @@ func cardTail(s string, n int) string {
 	return s[len(s)-n:]
 }
 
-func TestThinkingToggleShowsLineCount(t *testing.T) {
+func TestThinkingHeaderShowsDuration(t *testing.T) {
 	content := renderConversation(convView{
-		lines: []session.Line{{Type: "assistant", Content: "answer", Thinking: "l1\nl2\nl3"}},
+		lines: []session.Line{{Type: "assistant", Content: "answer", Thinking: "thought", Duration: "1500ms"}},
 		width: 80,
 		md:    &mdState{},
 	})
-	if !strings.Contains(content, "thinking · 3 lines") {
-		t.Fatalf("thinking toggle should show the line count:\n%s", content)
+	if !strings.Contains(content, "▾ 思考 · 持续了 2 秒") {
+		t.Fatalf("thinking header should show the persisted duration:\n%s", content)
+	}
+	if !strings.Contains(content, "thought") {
+		t.Fatalf("thinking content must be visible by default:\n%s", content)
+	}
+
+	collapsed := renderConversation(convView{
+		lines:             []session.Line{{Type: "assistant", Content: "answer", Thinking: "thought", Duration: "1500ms"}},
+		collapsedThinking: map[int]bool{0: true},
+		width:             80,
+		md:                &mdState{},
+	})
+	if !strings.Contains(collapsed, "▸ 思考 · 持续了 2 秒") {
+		t.Fatalf("collapsed thinking header must keep the duration:\n%s", collapsed)
+	}
+	if strings.Contains(collapsed, "thought") {
+		t.Fatalf("collapsed thinking content must be hidden:\n%s", collapsed)
 	}
 }

@@ -225,6 +225,106 @@ func TestSessionCommandOpensSessionList(t *testing.T) {
 	}
 }
 
+func TestSessionOverlayDefaultsToFirstHistory(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	manager.sessions = []session.Session{
+		{ID: "session-1", Mode: "read", UpdatedAt: state.UpdatedAt},
+		{ID: "session-2", Mode: "read", UpdatedAt: state.UpdatedAt},
+	}
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	updated, _ := model.Update(sessionsLoadedMsg{sessions: manager.sessions})
+	m := updated.(Model)
+
+	m.input.SetValue("/session")
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if m.overlay != overlaySession {
+		t.Fatalf("expected session overlay, got %v", m.overlay)
+	}
+	if m.sessionIndex != 1 {
+		t.Fatalf("expected default selection on first history entry (index 1), got %d", m.sessionIndex)
+	}
+
+	// 空列表时回退到 "new session"（索引 0）
+	empty := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
+	empty.input.SetValue("/session")
+	updated, _ = empty.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if m.sessionIndex != 0 {
+		t.Fatalf("expected default selection on new session (index 0) with empty list, got %d", m.sessionIndex)
+	}
+}
+
+func TestSessionsLoadedAfterOpenDefaultsToFirstHistory(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+
+	// 打开时列表还没加载（空），默认停在 "new"
+	model.input.SetValue("/session")
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m := updated.(Model)
+	if m.sessionIndex != 0 {
+		t.Fatalf("expected index 0 before sessions load, got %d", m.sessionIndex)
+	}
+
+	// 加载完成后跳到第一条历史
+	sessions := []session.Session{
+		{ID: "session-1", Mode: "read", UpdatedAt: state.UpdatedAt},
+		{ID: "session-2", Mode: "read", UpdatedAt: state.UpdatedAt},
+	}
+	updated, _ = m.Update(sessionsLoadedMsg{sessions: sessions})
+	m = updated.(Model)
+	if m.sessionIndex != 1 {
+		t.Fatalf("expected index 1 after sessions load, got %d", m.sessionIndex)
+	}
+}
+
+func TestRenderSessionListScrollWindow(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	model.height = 24 // 可见窗口 = (24-9)/2 = 7 条
+	model.overlay = overlaySession
+
+	sessions := make([]session.Session, 0, 20)
+	for i := 0; i < 20; i++ {
+		sessions = append(sessions, session.Session{
+			ID:        fmt.Sprintf("session-%02d", i+1),
+			Mode:      "read",
+			UpdatedAt: state.UpdatedAt,
+		})
+	}
+	updated, _ := model.Update(sessionsLoadedMsg{sessions: sessions})
+	m := updated.(Model)
+
+	// 选中第一条历史：窗口从头开始，末尾条目不渲染
+	m.sessionIndex = 1
+	out := m.renderSessionList()
+	if !strings.Contains(out, "session-01") {
+		t.Fatal("expected first session visible when selection at top")
+	}
+	if strings.Contains(out, "session-20") {
+		t.Fatal("expected last session outside the scroll window")
+	}
+
+	// 选中最后一条：窗口滚到末尾，选中项可见且不再显示开头条目
+	m.sessionIndex = 20
+	out = m.renderSessionList()
+	if !strings.Contains(out, "> session-20") {
+		t.Fatal("expected selected last session visible in window")
+	}
+	if strings.Contains(out, "session-01") {
+		t.Fatal("expected first session scrolled out of the window")
+	}
+
+	// 渲染行数有上界：标题 + new + 空行 + padding 2 行 + 窗口 7 条 × 2 行 = 19 行
+	if got := strings.Count(strings.TrimRight(out, "\n"), "\n") + 1; got > 19 {
+		t.Fatalf("expected rendered overlay to stay within 19 lines, got %d", got)
+	}
+}
+
 func TestShiftTabChangesMode(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	manager := newStubManager()
@@ -288,7 +388,7 @@ func TestRunLineModeAppliesPendingWrite(t *testing.T) {
 		t.Fatalf("expected pending write to be applied, got path=%q content=%q", applier.path, applier.content)
 	}
 }
-func TestThinkingToggleEnterExpandsAndCollapses(t *testing.T) {
+func TestThinkingToggleEnterCollapsesAndExpands(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	manager := newStubManager()
 	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
@@ -297,17 +397,23 @@ func TestThinkingToggleEnterExpandsAndCollapses(t *testing.T) {
 	}
 	model.updateViewport()
 
-	// First Enter (empty input, viewport at bottom): expand thinking
+	// Thinking starts expanded (zcode style); first Enter collapses it.
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	next := updated.(Model)
-	if !next.expandedThinking[0] {
-		t.Fatalf("expected thinking expanded after first Enter, got %v", next.expandedThinking[0])
+	if !next.collapsedThinking[0] {
+		t.Fatalf("expected thinking collapsed after first Enter, got %v", next.collapsedThinking[0])
 	}
-	// Second Enter: collapse back to the "thinking" label
+	if strings.Contains(next.renderLines(), "step by step") {
+		t.Fatal("collapsed thinking content must be hidden")
+	}
+	// Second Enter: expand it again.
 	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	next = updated.(Model)
-	if next.expandedThinking[0] {
-		t.Fatalf("expected thinking collapsed after second Enter, got %v", next.expandedThinking[0])
+	if next.collapsedThinking[0] {
+		t.Fatalf("expected thinking expanded after second Enter, got %v", next.collapsedThinking[0])
+	}
+	if !strings.Contains(next.renderLines(), "step by step") {
+		t.Fatal("expanded thinking content must be visible")
 	}
 }
 
@@ -324,7 +430,7 @@ func TestThinkingMouseClickToggles(t *testing.T) {
 	content := model.renderLines()
 	toggleLineIdx := -1
 	for i, l := range strings.Split(content, "\n") {
-		if strings.Contains(l, "thinking") {
+		if strings.Contains(l, "思考") {
 			toggleLineIdx = i
 			break
 		}
@@ -336,17 +442,17 @@ func TestThinkingMouseClickToggles(t *testing.T) {
 	y := toggleLineIdx - model.viewport.YOffset + 1
 	x := 2
 
-	// First click on the "thinking" label: expand to show content
+	// First click on the "思考" label: collapse the expanded content
 	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: x, Y: y})
 	next := updated.(Model)
-	if !next.expandedThinking[0] {
-		t.Fatalf("expected thinking expanded after click, got %v", next.expandedThinking[0])
+	if !next.collapsedThinking[0] {
+		t.Fatalf("expected thinking collapsed after click, got %v", next.collapsedThinking[0])
 	}
-	// Click again: collapse back to the "thinking" label
+	// Click again: expand back
 	updated, _ = next.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: x, Y: y})
 	next = updated.(Model)
-	if next.expandedThinking[0] {
-		t.Fatalf("expected thinking collapsed after second click, got %v", next.expandedThinking[0])
+	if next.collapsedThinking[0] {
+		t.Fatalf("expected thinking expanded after second click, got %v", next.collapsedThinking[0])
 	}
 }
 
@@ -362,7 +468,7 @@ func TestThinkingMouseClickDuringStreaming(t *testing.T) {
 	content := model.renderLines()
 	toggleLineIdx := -1
 	for i, l := range strings.Split(content, "\n") {
-		if strings.Contains(l, "thinking") {
+		if strings.Contains(l, "思考") {
 			toggleLineIdx = i
 			break
 		}
@@ -374,8 +480,8 @@ func TestThinkingMouseClickDuringStreaming(t *testing.T) {
 
 	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
 	next := updated.(Model)
-	if !next.expandedThinking[-1] {
-		t.Fatalf("expected streaming thinking expanded after click, got %v", next.expandedThinking[-1])
+	if !next.collapsedThinking[-1] {
+		t.Fatalf("expected streaming thinking collapsed after click, got %v", next.collapsedThinking[-1])
 	}
 }
 
@@ -391,7 +497,7 @@ func TestMouseClickOutsideViewportIgnored(t *testing.T) {
 	// Click on the status bar (row 0): must not toggle
 	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: 0})
 	next := updated.(Model)
-	if next.expandedThinking[0] {
+	if next.collapsedThinking[0] {
 		t.Fatal("click on status bar must not toggle thinking")
 	}
 	// Click on a non-toggle content row (the assistant message row at content
@@ -399,13 +505,13 @@ func TestMouseClickOutsideViewportIgnored(t *testing.T) {
 	y := 2 // body row 2 = viewport content line 1 (assistant message)
 	updated, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
 	next = updated.(Model)
-	if next.expandedThinking[0] {
+	if next.collapsedThinking[0] {
 		t.Fatal("click on a non-toggle row must not toggle thinking")
 	}
 	// Release (not a press) must not toggle either
 	updated, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft, X: 2, Y: y + 1})
 	next = updated.(Model)
-	if next.expandedThinking[0] {
+	if next.collapsedThinking[0] {
 		t.Fatal("mouse release must not toggle thinking")
 	}
 }
@@ -422,8 +528,8 @@ func TestThinkingStreamsVisiblyDuringThinkingPhase(t *testing.T) {
 	updated, _ := model.Update(outputMsg("\x00thinking:step by step "))
 	updated, _ = updated.Update(outputMsg("\x00thinking:carefully"))
 	next := updated.(Model)
-	if !next.expandedThinking[-1] {
-		t.Fatal("streaming thinking must auto-expand while streaming")
+	if next.collapsedThinking[-1] {
+		t.Fatal("streaming thinking must be expanded (not collapsed) while streaming")
 	}
 	// Let the render tick reveal the buffered thinking text.
 	for i := 0; i < 50 && next.thinkingTypewriterPos < len(next.thinkingContent); i++ {
@@ -434,11 +540,16 @@ func TestThinkingStreamsVisiblyDuringThinkingPhase(t *testing.T) {
 	if !strings.Contains(content, "step by step carefully") {
 		t.Fatalf("thinking content must be visible while streaming:\n%s", content)
 	}
+	if !strings.Contains(content, "▾ 思考") {
+		t.Fatalf("expanded thinking header must render:\n%s", content)
+	}
 }
 
-// TestAnswerStartAutoCollapsesThinking verifies the thinking block collapses
-// back to its toggle once answer text starts arriving.
-func TestAnswerStartAutoCollapsesThinking(t *testing.T) {
+// TestAnswerKeepsThinkingVisible verifies the zcode-style behavior: the
+// thinking block stays expanded once answer text starts arriving — with
+// reasoning-heavy models most of the visible narration lives in thinking, so
+// collapsing it would hide everything between tool calls.
+func TestAnswerKeepsThinkingVisible(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
 	model.busy = true
@@ -446,17 +557,27 @@ func TestAnswerStartAutoCollapsesThinking(t *testing.T) {
 	updated, _ = updated.Update(outputMsg("hello "))
 	updated, _ = updated.Update(outputMsg("world"))
 	next := updated.(Model)
-	if next.expandedThinking[-1] {
-		t.Fatal("thinking must auto-collapse when the answer starts")
+	// Advance the typewriter so the buffered text becomes visible.
+	for i := 0; i < 50 && next.typewriterPos < len(next.currentResponse); i++ {
+		updated, _ = next.Update(renderTickMsg(time.Now()))
+		next = updated.(Model)
 	}
-	if !strings.Contains(next.renderLines(), "▸ thinking") {
-		t.Fatal("collapsed thinking toggle must still be rendered")
+	content := next.renderLines()
+	// ANSI markup wraps words separately, so match single tokens.
+	if !strings.Contains(content, "hello") || !strings.Contains(content, "world") {
+		t.Fatalf("answer must render:\n%s", content)
+	}
+	if !strings.Contains(content, "step by step") {
+		t.Fatal("thinking content must stay visible once the answer starts")
+	}
+	if !strings.Contains(content, "▾ 思考") {
+		t.Fatalf("expanded thinking header must render:\n%s", content)
 	}
 }
 
-// TestManualToggleSurvivesAnswerStart verifies a user-initiated toggle wins
-// over the auto expand/collapse behavior.
-func TestManualToggleSurvivesAnswerStart(t *testing.T) {
+// TestManualCollapseSurvivesAnswerStart verifies a user-initiated collapse
+// isn't undone when the answer starts streaming.
+func TestManualCollapseSurvivesAnswerStart(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
 	model.busy = true
@@ -464,17 +585,17 @@ func TestManualToggleSurvivesAnswerStart(t *testing.T) {
 	// User collapses it manually while streaming (Enter with empty input).
 	updated, _ = updated.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	next := updated.(Model)
-	if next.expandedThinking[-1] {
+	if !next.collapsedThinking[-1] {
 		t.Fatal("manual Enter toggle should collapse streaming thinking")
 	}
-	if !next.thinkingTouched {
-		t.Fatal("manual toggle must set thinkingTouched")
-	}
-	// Answer starts: auto-collapse must not fight the user's choice.
+	// Answer starts: the block must stay collapsed.
 	updated, _ = next.Update(outputMsg("the answer"))
 	final := updated.(Model)
-	if final.expandedThinking[-1] {
-		t.Fatal("auto-collapse must not override a manual toggle")
+	if !final.collapsedThinking[-1] {
+		t.Fatal("manual collapse must survive answer start")
+	}
+	if strings.Contains(final.renderLines(), "step by step") {
+		t.Fatal("collapsed thinking content must stay hidden")
 	}
 }
 
@@ -500,7 +621,7 @@ func TestClickToggleWithWideLineAbove(t *testing.T) {
 	wrapped := lipgloss.NewStyle().Width(vw).MaxWidth(vw).Render(content)
 	toggleRow := -1
 	for i, l := range strings.Split(wrapped, "\n") {
-		if strings.Contains(l, "thinking") {
+		if strings.Contains(l, "思考") {
 			toggleRow = i
 			break
 		}
@@ -511,7 +632,7 @@ func TestClickToggleWithWideLineAbove(t *testing.T) {
 	y := toggleRow - model.viewport.YOffset + 1
 	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
 	next := updated.(Model)
-	if !next.expandedThinking[1] {
+	if !next.collapsedThinking[1] {
 		t.Fatalf("click must toggle thinking even with a wide line above (toggle row %d)", toggleRow)
 	}
 }
@@ -572,7 +693,7 @@ func TestToolCallResetsStreamingState(t *testing.T) {
 	if next.thinkingContent != "" || next.currentResponse != "" {
 		t.Fatalf("streaming buffers must be flushed into history, got %q / %q", next.thinkingContent, next.currentResponse)
 	}
-	if next.thinkingTouched || next.expandedThinking[-1] {
+	if next.collapsedThinking[-1] {
 		t.Fatal("streaming thinking state must be cleared after a tool call")
 	}
 }
@@ -615,7 +736,7 @@ func TestThinkingRendersAboveAnswer(t *testing.T) {
 	toggleIdx := -1
 	answerIdx := -1
 	for i, l := range strings.Split(model.renderLines(), "\n") {
-		if strings.Contains(l, "thinking") && toggleIdx < 0 {
+		if strings.Contains(l, "思考") && toggleIdx < 0 {
 			toggleIdx = i
 		}
 		// ANSI escape sequences render words separately; match a plain token.
@@ -639,15 +760,13 @@ func TestThinkingCollapseWithMultilineExpansion(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	manager := newStubManager()
 	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
-	// Two assistant messages, each with multiline thinking.
+	// Two assistant messages, each with multiline thinking (both expanded by
+	// default, zcode style).
 	multi := "line1\nline2\nline3"
 	_ = manager.AppendLine(session.Line{Type: "assistant", Content: "answer one", Thinking: multi})
 	_ = manager.AppendLine(session.Line{Type: "assistant", Content: "answer two", Thinking: multi})
 	model.updateViewport()
 
-	// Expand BOTH thinking blocks.
-	model.expandedThinking[0] = true
-	model.expandedThinking[1] = true
 	content := model.renderLines()
 
 	// Locate the SECOND thinking toggle in the rendered content and click it.
@@ -655,7 +774,7 @@ func TestThinkingCollapseWithMultilineExpansion(t *testing.T) {
 	secondToggle := -1
 	count := 0
 	for i, l := range lines {
-		if strings.Contains(l, "thinking") {
+		if strings.Contains(l, "思考") {
 			count++
 			if count == 2 {
 				secondToggle = i
@@ -669,12 +788,12 @@ func TestThinkingCollapseWithMultilineExpansion(t *testing.T) {
 	y := secondToggle - model.viewport.YOffset + 1
 	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
 	next := updated.(Model)
-	if next.expandedThinking[1] {
-		t.Fatalf("click on second toggle (content line %d) must collapse thinking #1, got expandedThinking=%v", secondToggle, next.expandedThinking)
+	if !next.collapsedThinking[1] {
+		t.Fatalf("click on second toggle (content line %d) must collapse thinking #2, got collapsedThinking=%v", secondToggle, next.collapsedThinking)
 	}
 	// First block must remain expanded.
-	if !next.expandedThinking[0] {
-		t.Fatalf("first thinking block should stay expanded, got %v", next.expandedThinking)
+	if next.collapsedThinking[0] {
+		t.Fatalf("first thinking block should stay expanded, got %v", next.collapsedThinking)
 	}
 }
 

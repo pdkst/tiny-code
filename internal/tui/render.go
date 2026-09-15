@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/viewport"
 	"github.com/charmbracelet/glamour"
@@ -60,28 +61,77 @@ func (s *mdState) render(content string, width int) string {
 // convView is everything renderConversation needs to paint one conversation
 // (the main chat or a sub-agent pane) in the shared message style.
 type convView struct {
-	lines            []session.Line
-	streamText       string
-	streamThinking   string
-	textPos          int // typewriter offset into streamText
-	thinkPos         int // typewriter offset into streamThinking
-	busy             bool
-	thinkPhase       int
-	expandedTools    map[int]bool
-	expandedThinking map[int]bool
-	md               *mdState
-	width            int
-	// targets, when non-nil, receives clickable toggle rows keyed by viewport
-	// row index (post soft-wrap), mirroring Model.toggleTargets.
-	targets map[int]toggleLine
-	// subAgentLines maps tool line indexes to sub-agent pane ids; those lines
-	// become clickable to open the matching sub-agent pane.
+	lines          []session.Line
+	streamText     string
+	streamThinking string
+	textPos        int // typewriter offset into streamText
+	thinkPos       int // typewriter offset into streamThinking
+	busy           bool
+	thinkPhase     int
+	expandedTools  map[int]bool
+	// collapsedThinking marks blocks the user folded up; absent = expanded
+	// (zcode style: reasoning stays readable), -1 is the streaming block.
+	collapsedThinking map[int]bool
+	// thinkElapsed is the streaming thinking phase's (live) duration for the
+	// "思考 · 持续了 N 秒" header.
+	thinkElapsed  time.Duration
+	md            *mdState
+	width         int
+	targets       map[int]toggleLine
 	subAgentLines map[int]string
+	// subBadges carries the live state of running sub-agent panes so tool
+	// lines linked to one render a "运行中" header instead of a finished ✓.
+	subBadges map[string]subPaneBadge
+	// pendingPanes lists running panes with no linked tool line yet (the
+	// sub_agent call is still executing); each gets a synthesized live card
+	// at the bottom so the run is visible and clickable from dispatch time.
+	pendingPanes []string
+}
+
+// subPaneBadge is the render-time snapshot of a sub-agent pane.
+type subPaneBadge struct {
+	id      string
+	task    string
+	running bool
+	failed  bool
+	elapsed time.Duration
 }
 
 // maxThinkingLines caps an expanded thinking block so a very long reasoning
 // trace can't dominate the viewport or stall rendering.
 const maxThinkingLines = 400
+
+// thinkingLabel renders the zcode-style header of a thinking block:
+// "▾ 思考 · 持续了 3 秒" (duration omitted when unknown).
+func thinkingLabel(collapsed bool, d time.Duration) string {
+	state := "▾"
+	if collapsed {
+		state = "▸"
+	}
+	if d > 0 {
+		return fmt.Sprintf("%s 思考 · 持续了 %s", state, humanizeDuration(d))
+	}
+	return state + " 思考"
+}
+
+// humanizeDuration renders a duration the way zcode does ("不到 1 秒",
+// "12 秒", "1 分 5 秒").
+func humanizeDuration(d time.Duration) string {
+	switch {
+	case d < time.Second:
+		return "不到 1 秒"
+	case d < time.Minute:
+		return fmt.Sprintf("%d 秒", int(d.Seconds()+0.5))
+	default:
+		return fmt.Sprintf("%d 分 %d 秒", int(d.Minutes()), int(d.Seconds())%60)
+	}
+}
+
+// parseDuration parses a persisted Duration string, 0 when empty/invalid.
+func parseDuration(s string) time.Duration {
+	d, _ := time.ParseDuration(s)
+	return d
+}
 
 // renderConversation paints session lines plus the streaming block in the
 // shared chat style: dot markers, collapsible thinking, tool output trees and
@@ -148,18 +198,16 @@ func renderConversation(v convView) string {
 			contentWidth := max(20, vw-4)
 			assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
 			// Thinking happens before the answer is spoken, so it renders above
-			// the assistant message (and can be collapsed back to its label).
+			// the assistant message. zcode style: the reasoning stays visible
+			// under its header until the user collapses it.
 			if line.Thinking != "" {
 				gap()
 				thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2)
-				state := "▸"
-				if v.expandedThinking[i] {
-					state = "▾"
-				}
-				label := fmt.Sprintf("%s thinking · %d lines", state, strings.Count(line.Thinking, "\n")+1)
-				toggleAt(toggleLine{kind: "thinking", lineIndex: i}, grayDot+" "+thinkingStyle.Render(label))
-				if v.expandedThinking[i] {
-					thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4).Width(contentWidth)
+				collapsed := v.collapsedThinking[i]
+				toggleAt(toggleLine{kind: "thinking", lineIndex: i},
+					grayDot+" "+thinkingStyle.Render(thinkingLabel(collapsed, parseDuration(line.Duration))))
+				if !collapsed {
+					thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("7")).PaddingLeft(4).Width(contentWidth)
 					appendContent(thinkingStyleExpanded.Render(truncateOutput(line.Thinking, maxThinkingLines)))
 				}
 			}
@@ -178,23 +226,34 @@ func renderConversation(v convView) string {
 				Replay:   v.subAgentLines[i] != "",
 				FileView: fileView,
 				Width:    vw,
-			}.View()
-			// The whole card is clickable (expand/collapse, open the sub-agent
-			// pane, or open the floating file viewer); register every row it
-			// occupies.
+			}
+			// A sub_agent card whose run is still streaming shows live state
+			// (⟳ 运行中 + elapsed) instead of the finished ✓.
+			if badge, ok := v.subBadges[v.subAgentLines[i]]; ok && badge.running {
+				card.Running = true
+				card.Elapsed = badge.elapsed
+			}
+			view := card.View()
+			// File tool cards split the header row into two click zones: the
+			// filename zone opens the floating viewer, the rest toggles the
+			// in-place expansion (expanded body rows always toggle).
 			target := toggleLine{kind: "tool", lineIndex: i}
 			switch {
 			case v.subAgentLines[i] != "":
-				target = toggleLine{kind: "subagent", lineIndex: i}
+				target = toggleLine{kind: "subagent", lineIndex: i, paneID: v.subAgentLines[i]}
 			case fileView:
-				target = toggleLine{kind: "fileview", lineIndex: i}
+				target = toggleLine{kind: "fileview", lineIndex: i, splitX: card.headerSplitWidth()}
 			}
 			if v.targets != nil {
-				for r := 0; r < rowsOf(card); r++ {
-					v.targets[contentRowNo+r] = target
+				for r := 0; r < rowsOf(view); r++ {
+					t := target
+					if fileView && r > 0 {
+						t = toggleLine{kind: "tool", lineIndex: i}
+					}
+					v.targets[contentRowNo+r] = t
 				}
 			}
-			appendContent(card)
+			appendContent(view)
 		case "slash":
 			gap()
 			appendContent(lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render(line.Content))
@@ -229,6 +288,35 @@ func renderConversation(v convView) string {
 			appendContent(card)
 		}
 	}
+	// Live sub-agent cards: a dispatch whose sub_agent tool call hasn't
+	// returned yet has no persisted line, so synthesize one running card per
+	// pending pane at the bottom. Clicking it opens the live replay pane
+	// immediately instead of staring at the "思考中" dots until completion.
+	for _, id := range v.pendingPanes {
+		badge, ok := v.subBadges[id]
+		if !ok {
+			continue
+		}
+		gap()
+		input, _ := json.Marshal(map[string]string{"task": badge.task})
+		card := toolCard{
+			Name:    "sub_agent",
+			Input:   string(input),
+			Running: badge.running,
+			Failed:  badge.failed,
+			Elapsed: badge.elapsed,
+			Replay:  true,
+			Width:   vw,
+		}
+		view := card.View()
+		target := toggleLine{kind: "subagent", lineIndex: -1, paneID: id}
+		if v.targets != nil {
+			for r := 0; r < rowsOf(view); r++ {
+				v.targets[contentRowNo+r] = target
+			}
+		}
+		appendContent(view)
+	}
 	// Streaming block: thinking usually arrives first and must stay visible
 	// while it streams (typewriter), independent of whether answer text has
 	// started. Both blocks are gated on their own content, not on each other.
@@ -237,16 +325,13 @@ func renderConversation(v convView) string {
 		if v.streamThinking != "" {
 			gap()
 			thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2)
-			state := "▸"
-			if v.expandedThinking[-1] {
-				state = "▾"
-			}
-			revealed := visibleSlice(v.streamThinking, v.thinkPos)
-			label := fmt.Sprintf("%s thinking · %d lines", state, strings.Count(revealed, "\n")+1)
-			toggleAt(toggleLine{kind: "thinking", lineIndex: -1}, grayDot+" "+thinkingStyle.Render(label))
-			if v.expandedThinking[-1] {
-				thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(4).Width(contentWidth)
-				appendContent(thinkingStyleExpanded.Render(truncateOutput(revealed, maxThinkingLines)))
+			collapsed := v.collapsedThinking[-1]
+			toggleAt(toggleLine{kind: "thinking", lineIndex: -1},
+				grayDot+" "+thinkingStyle.Render(thinkingLabel(collapsed, v.thinkElapsed)))
+			if !collapsed {
+				thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("7")).PaddingLeft(4).Width(contentWidth)
+				appendContent(thinkingStyleExpanded.Render(
+					truncateOutput(visibleSlice(v.streamThinking, v.thinkPos), maxThinkingLines)))
 			}
 		}
 		if v.streamText != "" {
@@ -256,8 +341,8 @@ func renderConversation(v convView) string {
 		}
 	} else if v.busy {
 		gap()
-		dots := strings.Repeat(".", v.thinkPhase+1)
-		appendContent(grayDot + " " + styleDim.PaddingLeft(2).Render("thinking"+dots))
+		dots := strings.Repeat("·", v.thinkPhase+1)
+		appendContent(grayDot + " " + styleDim.PaddingLeft(2).Render("思考中"+dots))
 	}
 	return strings.Join(result, "\n")
 }
@@ -277,10 +362,17 @@ type subAgentPane struct {
 	running        bool
 	thinkPhase     int
 	tickCount      int
+	// bg marks a run dispatched with run_in_background: it outlives the
+	// dispatching agent turn, so turn-end must not force-finalize the pane.
+	bg bool
+	// failed records an error event so the running card can show ✕.
+	failed bool
+	// started drives the live "运行中 Ns" elapsed display.
+	started time.Time
 
-	expandedTools    map[int]bool
-	expandedThinking map[int]bool
-	md               mdState
+	expandedTools     map[int]bool
+	collapsedThinking map[int]bool
+	md                mdState
 
 	vp          viewport.Model
 	targets     map[int]toggleLine
@@ -289,27 +381,27 @@ type subAgentPane struct {
 
 func newSubAgentPane(id, task string) *subAgentPane {
 	return &subAgentPane{
-		id:               id,
-		task:             task,
-		expandedTools:    make(map[int]bool),
-		expandedThinking: make(map[int]bool),
+		id:                id,
+		task:              task,
+		expandedTools:     make(map[int]bool),
+		collapsedThinking: make(map[int]bool),
 	}
 }
 
 // view assembles the convView for this pane.
 func (p *subAgentPane) view(width int) convView {
 	return convView{
-		lines:            p.lines,
-		streamText:       p.streamText,
-		streamThinking:   p.streamThinking,
-		textPos:          p.textPos,
-		thinkPos:         p.thinkPos,
-		busy:             p.running,
-		thinkPhase:       p.thinkPhase,
-		expandedTools:    p.expandedTools,
-		expandedThinking: p.expandedThinking,
-		md:               &p.md,
-		width:            width,
+		lines:             p.lines,
+		streamText:        p.streamText,
+		streamThinking:    p.streamThinking,
+		textPos:           p.textPos,
+		thinkPos:          p.thinkPos,
+		busy:              p.running,
+		thinkPhase:        p.thinkPhase,
+		expandedTools:     p.expandedTools,
+		collapsedThinking: p.collapsedThinking,
+		md:                &p.md,
+		width:             width,
 	}
 }
 
@@ -347,7 +439,7 @@ func (p *subAgentPane) finalize() {
 		p.textPos = 0
 		p.thinkPos = 0
 	}
-	delete(p.expandedThinking, -1)
+	delete(p.collapsedThinking, -1)
 }
 
 // advance moves the pane's typewriter effects one tick forward; it reports
@@ -369,16 +461,12 @@ func (p *subAgentPane) applyEvent(width int, ev subAgentEvent) {
 	switch ev.Kind {
 	case "start":
 		p.running = true
+		p.bg = ev.Background
+		p.started = time.Now()
 		p.lines = append(p.lines, session.Line{Type: "user", Content: ev.Task})
 	case "thinking":
-		if p.streamThinking == "" {
-			p.expandedThinking[-1] = true
-		}
 		p.streamThinking += ev.Text
 	case "text":
-		if p.streamText == "" && p.streamThinking != "" {
-			p.expandedThinking[-1] = false
-		}
 		p.streamText += ev.Text
 	case "tool":
 		p.finalize()
@@ -391,6 +479,7 @@ func (p *subAgentPane) applyEvent(width int, ev subAgentEvent) {
 		})
 	case "error":
 		p.finalize()
+		p.failed = true
 		p.lines = append(p.lines, session.Line{Type: "error", Content: ev.Text})
 		p.running = false
 	case "done":
@@ -412,6 +501,7 @@ type subAgentEvent struct {
 	ToolInput  string `json:"toolInput,omitempty"`
 	ToolOutput string `json:"toolOutput,omitempty"`
 	Failed     bool   `json:"failed,omitempty"`
+	Background bool   `json:"bg,omitempty"`
 }
 
 func parseSubAgentEvent(raw string) (subAgentEvent, bool) {

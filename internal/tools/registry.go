@@ -23,6 +23,7 @@ func NewRegistry(files *FileTool, shell *ShellTool, sub *SubAgentTool, todos *To
 	r.register(&DeleteTool{files: files})
 	r.register(&RunShellTool{shell: shell})
 	r.register(&SubAgentTool2{sub: sub})
+	r.register(&TaskOutputTool{sub: sub})
 	r.register(&TodoWriteTool{store: todos})
 	r.register(&WebFetchTool{})
 	return r

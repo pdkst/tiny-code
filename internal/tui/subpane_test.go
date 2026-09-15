@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -64,6 +65,36 @@ func TestSubAgentEventStreamBuildsPane(t *testing.T) {
 	}
 }
 
+// TestFlushDoesNotPaintTurnTwice reproduces the duplicated-turn screenshot:
+// flushStreamingLine used to append the history line (which repaints) BEFORE
+// clearing the streaming buffers, so the painted frame held the same turn as
+// history plus a live streaming block — and with the render tick stopped at
+// turn end, that duplicated frame stayed on screen for good.
+func TestFlushDoesNotPaintTurnTwice(t *testing.T) {
+	model := newTestModel(t)
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	model = updated.(Model)
+	// A streamed answer with the typewriter still catching up (mid-reveal).
+	model.currentResponse = "HELLO WORLD STREAM"
+	model.thinkingContent = "THINKING"
+	model.typewriterPos = 6         // "HELLO " revealed so far
+	model.thinkingTypewriterPos = 4 // "THIN" revealed so far
+	model.thinkingStart = time.Now()
+
+	updated, _ = model.Update(doneMsg{})
+	model = updated.(Model)
+
+	if got := strings.Count(model.lastViewport, "HELLO"); got != 1 {
+		t.Fatalf("flushed turn painted %d times in the final frame:\n%s", got, model.lastViewport)
+	}
+	if got := strings.Count(model.lastViewport, "THINKING"); got != 1 {
+		t.Fatalf("flushed thinking painted %d times in the final frame:\n%s", got, model.lastViewport)
+	}
+	if model.currentResponse != "" || model.thinkingContent != "" {
+		t.Fatal("streaming buffers should be cleared after flush")
+	}
+}
+
 func TestSubAgentToolLineClickOpensPane(t *testing.T) {
 	model := newTestModel(t)
 	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"start","task":"scan"`)))
@@ -80,7 +111,7 @@ func TestSubAgentToolLineClickOpensPane(t *testing.T) {
 	found := false
 	for i, l := range strings.Split(model.renderLines(), "\n") {
 		_ = i
-		if strings.Contains(l, "sub_agent") {
+		if strings.Contains(l, "子任务") {
 			found = true
 			clickRow = i
 		}
@@ -94,14 +125,116 @@ func TestSubAgentToolLineClickOpensPane(t *testing.T) {
 		t.Fatalf("pane should be open, activeSub=%q", model.activeSub)
 	}
 	view := model.View()
-	if !strings.Contains(view, "sub-agent: scan") {
+	if !strings.Contains(view, "子任务: scan") {
 		t.Fatal("sub-agent pane not rendered in view")
 	}
 	// Clicking again closes the pane.
 	updated, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: clickRow + 1})
 	model = updated.(Model)
-	if model.activeSub != "" || strings.Contains(model.View(), "sub-agent: scan") {
+	if model.activeSub != "" || strings.Contains(model.View(), "子任务: scan") {
 		t.Fatal("pane should be closed after second click")
+	}
+}
+
+// TestRunningSubAgentCardVisibleBeforeCompletion verifies the async dispatch
+// UX: the moment the start event arrives — long before the sub_agent tool call
+// returns — a live "运行中" card shows in the conversation and clicking it
+// opens the streaming pane.
+func TestRunningSubAgentCardVisibleBeforeCompletion(t *testing.T) {
+	model := newTestModel(t)
+	updated, _ := model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"start","task":"deep scan","bg":true`)))
+	model = updated.(Model)
+
+	content := model.renderLines()
+	if !strings.Contains(content, "运行中") {
+		t.Fatalf("running card should be visible immediately:\n%s", content)
+	}
+	if !strings.Contains(content, "deep scan") {
+		t.Fatalf("running card should show the task:\n%s", content)
+	}
+	// The card is clickable even though no tool line exists yet.
+	row := -1
+	for i, l := range strings.Split(content, "\n") {
+		if strings.Contains(l, "运行中") {
+			row = i
+		}
+	}
+	if row < 0 {
+		t.Fatal("running card row not found")
+	}
+	updated, _ = model.Update(mouseClickAt(2, row+1))
+	model = updated.(Model)
+	if model.activeSub != "sub-1" {
+		t.Fatalf("clicking the running card should open the live pane, activeSub=%q", model.activeSub)
+	}
+	if !strings.Contains(model.View(), "子任务: deep scan") {
+		t.Fatal("live pane should render after clicking the running card")
+	}
+}
+
+// TestAsyncDispatchSurvivesToolMsgAndTurnEnd walks the full background flow:
+// dispatch toolMsg keeps the pane running, the turn ends while the run is
+// still streaming, and the late done event finalizes the pane and appends the
+// collection hint.
+func TestAsyncDispatchSurvivesToolMsgAndTurnEnd(t *testing.T) {
+	model := newTestModel(t)
+	model.busy = true
+	updated, _ := model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"start","task":"scan","bg":true`)))
+	model = updated.(Model)
+
+	updated, _ = model.Update(toolMsg{call: agent.ToolCall{
+		Name: "sub_agent", Input: `{"task":"scan"}`, Output: "dispatched", SubAgentID: "sub-1", SubAgentAsync: true,
+	}})
+	model = updated.(Model)
+	if pane := model.subPanes["sub-1"]; pane == nil || !pane.running {
+		t.Fatal("async dispatch must not finalize the pane")
+	}
+	if content := model.renderLines(); !strings.Contains(content, "运行中") {
+		t.Fatalf("dispatch line should render as running:\n%s", content)
+	}
+	// The dispatch line is linked for later replay clicks.
+	if got := model.subAgentByLine[len(model.manager.CurrentLines())-1]; got != "sub-1" {
+		t.Fatalf("dispatch line not linked to pane, got %q", got)
+	}
+
+	// Turn ends while the background run continues.
+	updated, _ = model.Update(doneMsg{})
+	model = updated.(Model)
+	if model.busy {
+		t.Fatal("turn should be finished")
+	}
+	if pane := model.subPanes["sub-1"]; pane == nil || !pane.running {
+		t.Fatal("doneMsg must not kill a still-running background pane")
+	}
+
+	// The run finishes later: pane finalizes and a system note tells the user
+	// how to collect the report.
+	updated, _ = model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"done"`)))
+	model = updated.(Model)
+	if pane := model.subPanes["sub-1"]; pane.running {
+		t.Fatal("pane should finalize on its done event")
+	}
+	lines := model.manager.CurrentLines()
+	last := lines[len(lines)-1]
+	if last.Type != "system" || !strings.Contains(last.Content, "后台子任务") || !strings.Contains(last.Content, "task_output") {
+		t.Fatalf("expected background completion note, got %s: %q", last.Type, last.Content)
+	}
+}
+
+// TestSyncRunStillFinalizesOnToolMsg guards the synchronous path: after the
+// done event, the tool message still finalizes a pane that missed its event.
+func TestSyncRunStillFinalizesOnToolMsg(t *testing.T) {
+	model := newTestModel(t)
+	updated, _ := model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"start","task":"x"`)))
+	model = updated.(Model)
+	if pane := model.subPanes["sub-1"]; pane == nil || !pane.running {
+		t.Fatal("pane should be running after start")
+	}
+	// Simulate a lost done event: the tool message is the safety net.
+	updated, _ = model.Update(toolMsg{call: agent.ToolCall{Name: "sub_agent", SubAgentID: "sub-1"}})
+	model = updated.(Model)
+	if pane := model.subPanes["sub-1"]; pane.running {
+		t.Fatal("sync toolMsg should defensively finalize the pane")
 	}
 }
 
@@ -178,7 +311,7 @@ func TestPaneToggleKeepsScrollPosition(t *testing.T) {
 	content := model.renderLines()
 	row := -1
 	for i, l := range strings.Split(content, "\n") {
-		if strings.Contains(l, "sub_agent") {
+		if strings.Contains(l, "子任务") {
 			row = i
 		}
 	}

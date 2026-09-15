@@ -103,8 +103,8 @@ type changesCard struct {
 func (c changesCard) View() string {
 	width := max(20, c.Width)
 	header := joinHeaderRow(
-		lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("15")).Render("⬒ workspace changes"),
-		lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render(fmt.Sprintf("%d files", len(c.Entries))),
+		lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("15")).Render("⬒ 工作区变更"),
+		lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render(fmt.Sprintf("%d 个文件", len(c.Entries))),
 		width,
 	)
 	rows := []string{header}
@@ -113,7 +113,7 @@ func (c changesCard) View() string {
 		rows = append(rows, "  "+renderChangeEntry(e))
 	}
 	if rest := len(c.Entries) - shown; rest > 0 {
-		rows = append(rows, styleHint.Render(fmt.Sprintf("  … +%d more", rest)))
+		rows = append(rows, styleHint.Render(fmt.Sprintf("  … 还有 %d 项", rest)))
 	}
 	return strings.Join(rows, "\n")
 }

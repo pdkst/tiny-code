@@ -63,6 +63,10 @@ type ToolCall struct {
 	Pending   *tools.PendingWrite
 	// SubAgentID links a sub_agent tool call to its replay pane in the TUI.
 	SubAgentID string
+	// SubAgentAsync marks a sub_agent call that only dispatched a background
+	// run (the TUI must not finalize the pane on this tool message — the run
+	// is still streaming into it).
+	SubAgentAsync bool
 }
 
 // SubAgentEvent is a streamed progress event from a delegated sub-agent run,
@@ -76,6 +80,10 @@ type SubAgentEvent struct {
 	ToolInput  string `json:"toolInput,omitempty"`
 	ToolOutput string `json:"toolOutput,omitempty"`
 	Failed     bool   `json:"failed,omitempty"`
+	// Background marks a run dispatched with run_in_background: it outlives
+	// the dispatching tool call (and possibly the whole agent turn), so the
+	// TUI keeps its pane alive past doneMsg and announces completion.
+	Background bool `json:"bg,omitempty"`
 }
 
 // subAgentEventPrefix marks emit chunks that carry a sub-agent progress event.
@@ -162,14 +170,17 @@ func (a *Agent) Compact(ctx context.Context, state *session.State) (string, erro
 func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool func(ToolCall), emit func(string) error) error {
 	// Bind sub-agent delegation to this run so delegated tasks inherit the
 	// session's model. Runs are serialized (TUI busy flag / line mode), so the
-	// shared SubAgentTool never sees concurrent bindings.
+	// shared SubAgentTool never sees concurrent bindings — background runs
+	// keep the closures they captured at dispatch time.
 	var curSubID string
+	var curSubAsync bool
 	var subSeq int
 	if a.deps.SubAgent != nil {
 		a.deps.SubAgent.Delegate = func(taskCtx context.Context, task string) (string, error) {
 			subSeq++
 			id := fmt.Sprintf("sub-%d-%d", time.Now().UnixNano(), subSeq)
 			curSubID = id
+			curSubAsync = false
 			emitEvent := func(ev SubAgentEvent) error {
 				ev.ID = id
 				data, err := json.Marshal(ev)
@@ -178,7 +189,33 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 				}
 				return emit(subAgentEventPrefix + string(data))
 			}
-			return a.runSubAgent(taskCtx, state, task, emitEvent)
+			return a.runSubAgent(taskCtx, state, task, false, emitEvent)
+		}
+		a.deps.SubAgent.StartBackground = func(taskCtx context.Context, task string) (string, error) {
+			subSeq++
+			id := fmt.Sprintf("sub-%d-%d", time.Now().UnixNano(), subSeq)
+			curSubID = id
+			curSubAsync = true
+			emitEvent := func(ev SubAgentEvent) error {
+				ev.ID = id
+				data, err := json.Marshal(ev)
+				if err != nil {
+					return nil
+				}
+				return emit(subAgentEventPrefix + string(data))
+			}
+			handle := a.deps.SubAgent.StartTask(id, task)
+			// The dispatching tool call returns at once, so taskCtx is
+			// canceled when executeToolCall returns — decouple the background
+			// run with its own timeout (interrupting the main run with Esc
+			// still cancels everything through the run's parent ctx).
+			runCtx, cancel := context.WithTimeout(context.WithoutCancel(taskCtx), subAgentToolTimeout)
+			go func() {
+				defer cancel()
+				summary, err := a.runSubAgent(runCtx, state, task, true, emitEvent)
+				handle.Finish(summary, err)
+			}()
+			return id, nil
 		}
 	}
 	// Tag sub_agent tool calls with the pane id the Delegate generated so the
@@ -190,8 +227,10 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 	hookedOnTool := func(call ToolCall) {
 		if call.Name == "sub_agent" && curSubID != "" {
 			call.SubAgentID = curSubID
+			call.SubAgentAsync = curSubAsync
 		}
 		curSubID = ""
+		curSubAsync = false
 		realOnTool(call)
 	}
 	// Build tool definitions from Registry
@@ -308,10 +347,11 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 // a sub-agent system prompt. The final assistant message is returned as the
 // report the parent sees as the tool result. When emitEvent is non-nil, the
 // sub-agent's progress (thinking, text, tool calls) is streamed out so the TUI
-// can replay it in a side pane.
-func (a *Agent) runSubAgent(ctx context.Context, parent *session.State, task string, emitEvent func(SubAgentEvent) error) (string, error) {
+// can replay it in a side pane; background runs are marked in the start event
+// so the TUI keeps their pane alive across the dispatching turn.
+func (a *Agent) runSubAgent(ctx context.Context, parent *session.State, task string, background bool, emitEvent func(SubAgentEvent) error) (string, error) {
 	if emitEvent != nil {
-		_ = emitEvent(SubAgentEvent{Kind: "start", Task: task})
+		_ = emitEvent(SubAgentEvent{Kind: "start", Task: task, Background: background})
 	}
 	defer func() {
 		if emitEvent != nil {
@@ -327,7 +367,7 @@ func (a *Agent) runSubAgent(ctx context.Context, parent *session.State, task str
 	sub := &Agent{
 		deps: Dependencies{
 			Client:      a.deps.Client,
-			Registry:    a.deps.Registry.Without("sub_agent", "write_file", "edit_file", "mkdir", "move", "delete"),
+			Registry:    a.deps.Registry.Without("sub_agent", "task_output", "write_file", "edit_file", "mkdir", "move", "delete"),
 			Logger:      a.deps.Logger,
 			MaxTokens:   a.deps.MaxTokens,
 			Temperature: a.deps.Temperature,

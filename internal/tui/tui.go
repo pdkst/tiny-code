@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -137,18 +138,21 @@ type Model struct {
 	expandedTools   map[int]bool
 	currentResponse string
 	thinkingPhase   int
-	// Thinking display
-	expandedThinking map[int]bool
-	thinkingContent  string
+	// Thinking display: blocks are expanded by default (zcode style — the
+	// reasoning text stays readable); the map marks blocks the user collapsed.
+	collapsedThinking map[int]bool
+	thinkingContent   string
+	// Thinking phase timing for the "思考 · 持续了 N 秒" header: the clock
+	// starts at the segment's first thinking chunk and freezes when answer
+	// text starts (or the segment is flushed into history).
+	thinkingStart   time.Time
+	thinkingElapsed time.Duration
 	// Clickable toggle targets: viewport content line -> toggle kind
 	toggleTargets map[int]toggleLine
 	// Typewriter effect (byte offsets, always snapped to rune boundaries)
 	typewriterPos         int
 	thinkingTypewriterPos int
-	// thinkingTouched is set once the user manually toggles the streaming
-	// thinking block; auto expand/collapse stops touching it afterwards.
-	thinkingTouched bool
-	tickCount       int
+	tickCount             int
 	// Markdown render cache keyed by content, valid for one width
 	md mdState
 	// Last content pushed into the viewport (skip redundant re-wraps)
@@ -188,10 +192,16 @@ type compactMsg struct {
 type memoryEditedMsg struct{ err error }
 
 // toggleLine identifies a clickable toggle in the rendered viewport content.
-// lineIndex is the session line index, or -1 for the streaming-thinking toggle.
+// lineIndex is the session line index, or -1 for the streaming-thinking toggle
+// and for synthesized live sub-agent cards (which carry paneID instead).
+// splitX optionally splits a row into two click zones: content columns left
+// of it trigger the primary action (e.g. open the file viewer), columns at or
+// right of it fall back to the plain toggle (expand/collapse).
 type toggleLine struct {
-	kind      string // "thinking" | "tool"
+	kind      string // "thinking" | "tool" | "pending" | "subagent" | "fileview"
 	lineIndex int
+	splitX    int    // content column where the fallback zone starts; 0 = whole row
+	paneID    string // sub-agent pane id for synthesized cards (lineIndex = -1)
 }
 
 func NewModel(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config) Model {
@@ -204,24 +214,24 @@ func NewModel(ctx context.Context, runner Runner, manager SessionManager, store 
 	vp := viewport.New(80, 10)
 
 	return Model{
-		ctx:              ctx,
-		runner:           runner,
-		manager:          manager,
-		store:            store,
-		applier:          applier,
-		state:            state,
-		cfg:              cfg,
-		input:            input,
-		viewport:         vp,
-		status:           buildStatus(cfg.Agent.Name, state.Model, state.Workspace, state.Mode, true),
-		events:           make(chan tea.Msg, 256),
-		expandedTools:    make(map[int]bool),
-		expandedThinking: make(map[int]bool),
-		toggleTargets:    make(map[int]toggleLine),
-		subPanes:         make(map[string]*subAgentPane),
-		subAgentByLine:   make(map[int]string),
-		turnChangeIdx:    make(map[string]int),
-		mouseEnabled:     true,
+		ctx:               ctx,
+		runner:            runner,
+		manager:           manager,
+		store:             store,
+		applier:           applier,
+		state:             state,
+		cfg:               cfg,
+		input:             input,
+		viewport:          vp,
+		status:            buildStatus(cfg.Agent.Name, state.Model, state.Workspace, state.Mode, true),
+		events:            make(chan tea.Msg, 256),
+		expandedTools:     make(map[int]bool),
+		collapsedThinking: make(map[int]bool),
+		toggleTargets:     make(map[int]toggleLine),
+		subPanes:          make(map[string]*subAgentPane),
+		subAgentByLine:    make(map[int]string),
+		turnChangeIdx:     make(map[string]int),
+		mouseEnabled:      true,
 	}
 }
 
@@ -307,7 +317,7 @@ func (m *Model) OpenOverlay(name string) {
 	switch name {
 	case "session":
 		m.openOverlay(overlaySession)
-		m.sessionIndex = 0
+		m.sessionIndex = m.defaultSessionIndex()
 	case "mode":
 		m.openOverlay(overlayMode)
 		m.modeIndex = 0
@@ -448,19 +458,42 @@ func (m *Model) resetStreaming() {
 	m.thinkingContent = ""
 	m.typewriterPos = 0
 	m.thinkingTypewriterPos = 0
-	m.thinkingTouched = false
-	delete(m.expandedThinking, -1)
+	delete(m.collapsedThinking, -1)
+	m.thinkingStart = time.Time{}
+	m.thinkingElapsed = 0
+}
+
+// thinkingDuration reports how long the current thinking phase ran. While
+// thinking is still streaming it returns the live elapsed time (the header
+// ticks along); after answer text starts it returns the frozen duration.
+func (m *Model) thinkingDuration() time.Duration {
+	if m.thinkingElapsed > 0 {
+		return m.thinkingElapsed
+	}
+	if !m.thinkingStart.IsZero() {
+		return time.Since(m.thinkingStart)
+	}
+	return 0
 }
 
 // flushStreamingLine folds whatever streamed so far into a completed assistant
 // history line, so the next block (a tool card, a new turn) starts below text
-// that already arrived.
+// that already arrived. The thinking phase's duration rides along in
+// line.Duration so the "思考 · 持续了 N 秒" header survives reloads.
 func (m *Model) flushStreamingLine() {
 	if m.currentResponse == "" && m.thinkingContent == "" {
 		return
 	}
-	m.appendLine(session.Line{Type: "assistant", Content: m.currentResponse, Thinking: m.thinkingContent})
+	line := session.Line{Type: "assistant", Content: m.currentResponse, Thinking: m.thinkingContent}
+	if m.thinkingContent != "" {
+		line.Duration = m.thinkingDuration().String()
+	}
+	// Clear the streaming buffers BEFORE the append repaints: appendLine
+	// renders the finished history line, and the still-filled streaming block
+	// would paint the same turn a second time — a frame that then lingers as
+	// the last one painted, because the render tick stops once the run ends.
 	m.resetStreaming()
+	m.appendLine(line)
 }
 
 // recordChange folds a workspace mutation into the per-turn tracker, keeping
@@ -531,11 +564,14 @@ func (m *Model) activePane() *subAgentPane {
 }
 
 // toggleSubPane opens/closes the replay pane for a sub-agent run. Clicking a
-// different sub_agent line switches panes.
+// different sub_agent line switches panes. A pane the start event hasn't
+// created yet (running card clicked at dispatch time) gets a placeholder that
+// the incoming events then fill.
 func (m *Model) toggleSubPane(id string) {
 	pane := m.subPanes[id]
 	if pane == nil {
-		return
+		pane = newSubAgentPane(id, "")
+		m.subPanes[id] = pane
 	}
 	if m.activeSub == id {
 		m.activeSub = ""
@@ -546,6 +582,56 @@ func (m *Model) toggleSubPane(id string) {
 	m.ensureSubPaneLayout(pane)
 }
 
+// subPaneBadges snapshots the live state of all sub-agent panes for rendering.
+// pendingPanes is ordered by start time so multiple live cards render stably
+// across repaints (map iteration order would make them flicker).
+func (m *Model) subPaneBadges() (map[string]subPaneBadge, []string) {
+	linked := make(map[string]bool, len(m.subAgentByLine))
+	for _, id := range m.subAgentByLine {
+		linked[id] = true
+	}
+	badges := make(map[string]subPaneBadge, len(m.subPanes))
+	type pendingPane struct {
+		id      string
+		started time.Time
+	}
+	var pending []pendingPane
+	for id, pane := range m.subPanes {
+		badge := subPaneBadge{id: id, task: pane.task, running: pane.running, failed: pane.failed}
+		if pane.running && !pane.started.IsZero() {
+			badge.elapsed = time.Since(pane.started)
+		}
+		badges[id] = badge
+		// Synthesize a live card only while the run has no tool line yet AND
+		// is still going; finished runs always have (or will get) their line.
+		if pane.running && !linked[id] {
+			pending = append(pending, pendingPane{id: id, started: pane.started})
+		}
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		if !pending[i].started.Equal(pending[j].started) {
+			return pending[i].started.Before(pending[j].started)
+		}
+		return pending[i].id < pending[j].id
+	})
+	ids := make([]string, len(pending))
+	for i, p := range pending {
+		ids[i] = p.id
+	}
+	return badges, ids
+}
+
+// anySubRunning reports whether any sub-agent pane is still streaming, so the
+// render tick keeps advancing live panes after the main turn has ended.
+func (m *Model) anySubRunning() bool {
+	for _, pane := range m.subPanes {
+		if pane.running {
+			return true
+		}
+	}
+	return false
+}
+
 // applySubAgentEvent folds a streamed sub-agent progress event into its pane.
 func (m *Model) applySubAgentEvent(ev subAgentEvent) {
 	pane := m.subPanes[ev.ID]
@@ -553,17 +639,44 @@ func (m *Model) applySubAgentEvent(ev subAgentEvent) {
 		pane = newSubAgentPane(ev.ID, ev.Task)
 		m.subPanes[ev.ID] = pane
 	}
+	if pane.task == "" && ev.Task != "" {
+		pane.task = ev.Task // placeholder created by an early click
+	}
 	width := max(20, m.floatPaneWidth()-4)
 	pane.applyEvent(width, ev)
+	// A finished background run announces itself in the conversation: the
+	// dispatching turn may be long over, and the model only sees the report
+	// once it calls task_output.
+	if ev.Kind == "done" || ev.Kind == "error" {
+		if pane.bg {
+			note := "后台子任务 " + ev.ID + " 已完成 — 用 task_output（task_id: \"" + ev.ID + "\"）获取报告"
+			if ev.Kind == "error" {
+				note = "后台子任务 " + ev.ID + " 失败：" + ev.Text
+			}
+			m.appendLine(session.Line{Type: "system", Content: note})
+			return
+		}
+		m.updateViewportStreaming()
+		return
+	}
+	if ev.Kind == "start" {
+		// A live running card just materialized (or the task line flipped to
+		// 运行中); later chunk events only touch the pane, whose repaint is
+		// driven by renderTick.
+		m.updateViewportStreaming()
+	}
 	// Newly opened pane may not have a viewport yet (if it was never shown
 	// the pane is rendered lazily on open via ensureSubPaneLayout).
 }
 
-// finishSubPanes stops all panes after a run ends.
+// finishSubPanes stops panes whose run cannot report its own end after a main
+// run finishes: synchronous runs finalize via their done event before the tool
+// message, so only a lost event needs this net. Background runs outlive the
+// turn and keep streaming until their own done/error event arrives.
 func (m *Model) finishSubPanes() {
 	width := max(20, m.floatPaneWidth()-4)
 	for _, pane := range m.subPanes {
-		if pane.running {
+		if pane.running && !pane.bg {
 			pane.finalize()
 			pane.running = false
 			pane.repaint(width, false)
@@ -599,20 +712,24 @@ func revealPos(s string, pos int) int {
 
 func (m *Model) renderLines() string {
 	m.toggleTargets = make(map[int]toggleLine)
+	badges, pending := m.subPaneBadges()
 	content := renderConversation(convView{
-		lines:            m.manager.CurrentLines(),
-		streamText:       m.currentResponse,
-		streamThinking:   m.thinkingContent,
-		textPos:          m.typewriterPos,
-		thinkPos:         m.thinkingTypewriterPos,
-		busy:             m.busy,
-		thinkPhase:       m.thinkingPhase,
-		expandedTools:    m.expandedTools,
-		expandedThinking: m.expandedThinking,
-		md:               &m.md,
-		width:            m.viewport.Width,
-		targets:          m.toggleTargets,
-		subAgentLines:    m.subAgentByLine,
+		lines:             m.manager.CurrentLines(),
+		streamText:        m.currentResponse,
+		streamThinking:    m.thinkingContent,
+		textPos:           m.typewriterPos,
+		thinkPos:          m.thinkingTypewriterPos,
+		busy:              m.busy,
+		thinkPhase:        m.thinkingPhase,
+		expandedTools:     m.expandedTools,
+		collapsedThinking: m.collapsedThinking,
+		thinkElapsed:      m.thinkingDuration(),
+		md:                &m.md,
+		width:             m.viewport.Width,
+		targets:           m.toggleTargets,
+		subAgentLines:     m.subAgentByLine,
+		subBadges:         badges,
+		pendingPanes:      pending,
 	})
 	return content
 }
@@ -661,8 +778,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// answer typewriter all advance here. The tick reschedules itself for
 		// as long as the agent is running — it must never kill its own chain
 		// before the first stream chunk arrives, or nothing repaints until
-		// the response completes.
-		if !m.busy {
+		// the response completes. Background sub-agents keep the chain alive
+		// after the turn ends so their live panes and cards keep ticking.
+		if !m.busy && !m.anySubRunning() {
 			return m, nil
 		}
 		m.tickCount++
@@ -681,7 +799,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.startRenderTick()
 	case sessionsLoadedMsg:
+		wasEmpty := len(m.sessionList) == 0
 		m.sessionList = msg.sessions
+		if m.overlay == overlaySession {
+			// 列表打开后加载才完成：若此前因空列表停在 "new"，跳到第一条历史
+			if wasEmpty && len(msg.sessions) > 0 && m.sessionIndex == 0 {
+				m.sessionIndex = 1
+			}
+			m.sessionIndex = min(m.sessionIndex, len(msg.sessions))
+		}
 		return m, nil
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
@@ -712,16 +838,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if strings.HasPrefix(content, "\x00thinking:") {
 			chunk := strings.TrimPrefix(content, "\x00thinking:")
-			// Auto-show thinking while it streams (unless the user took over).
-			if m.thinkingContent == "" && !m.thinkingTouched {
-				m.expandedThinking[-1] = true
+			// Start the thinking-phase clock at the segment's first chunk.
+			if m.thinkingContent == "" {
+				m.thinkingStart = time.Now()
 			}
 			m.thinkingContent += chunk
 		} else {
-			// Answer text started — collapse the thinking block back to its
-			// toggle, unless the user toggled it manually.
-			if m.currentResponse == "" && m.thinkingContent != "" && !m.thinkingTouched {
-				m.expandedThinking[-1] = false
+			// Answer text started — freeze the thinking clock. The thinking
+			// block stays expanded (zcode style): the reasoning remains visible
+			// above the answer unless the user collapses it.
+			if m.currentResponse == "" && m.thinkingContent != "" && m.thinkingElapsed == 0 {
+				m.thinkingElapsed = time.Since(m.thinkingStart)
 			}
 			m.currentResponse += content
 		}
@@ -743,19 +870,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			lineIdx := len(m.manager.CurrentLines()) - 1
 			m.subAgentByLine[lineIdx] = msg.call.SubAgentID
 			// The done event normally finalizes the pane; do it defensively in
-			// case the event was dropped or arrived before the tool line.
-			if pane := m.subPanes[msg.call.SubAgentID]; pane != nil {
+			// case the event was dropped or arrived before the tool line — but
+			// not for an async dispatch, whose run is only just beginning.
+			if pane := m.subPanes[msg.call.SubAgentID]; pane != nil && !msg.call.SubAgentAsync {
 				pane.finalize()
 				pane.running = false
 				pane.repaint(max(20, pane.vp.Width), false)
 			}
+			m.updateViewportStreaming()
 		}
 		if pending := msg.call.Pending; pending != nil {
 			if pending.IsNew || m.state.Mode == "bypass" {
 				if err := m.applier.ApplyWrite(pending.Path, pending.Content); err != nil {
 					m.appendLine(session.Line{Type: "error", Content: err.Error()})
 				} else {
-					m.appendLine(session.Line{Type: "system", Content: "wrote " + pending.Path})
+					m.appendLine(session.Line{Type: "system", Content: "已写入 " + pending.Path})
 					m.recordChange(appliedWriteChange(pending))
 				}
 			} else {
@@ -993,10 +1122,10 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 	}
 	emptyInput := strings.TrimSpace(m.input.Value()) == ""
 	// Streaming thinking stays toggleable while the agent runs (this is when
-	// users most often want to peek at or hide the live thinking text).
+	// users most often want to hide the live thinking text or peek at it —
+	// it starts expanded, zcode style).
 	if m.pending == nil && emptyInput && m.busy && m.thinkingContent != "" {
-		m.thinkingTouched = true
-		m.expandedThinking[-1] = !m.expandedThinking[-1]
+		m.collapsedThinking[-1] = !m.collapsedThinking[-1]
 		m.updateViewportStreaming()
 		return m, nil
 	}
@@ -1007,7 +1136,7 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 			// Try thinking expansion first (more specific)
 			for i := len(lines) - 1; i >= 0; i-- {
 				if lines[i].Type == "assistant" && lines[i].Thinking != "" {
-					m.expandedThinking[i] = !m.expandedThinking[i]
+					m.collapsedThinking[i] = !m.collapsedThinking[i]
 					m.updateViewportStreaming()
 					return m, nil
 				}
@@ -1094,7 +1223,7 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 		switch target.kind {
 		case "thinking":
-			pane.expandedThinking[target.lineIndex] = !pane.expandedThinking[target.lineIndex]
+			pane.collapsedThinking[target.lineIndex] = !pane.collapsedThinking[target.lineIndex]
 		case "tool":
 			pane.expandedTools[target.lineIndex] = !pane.expandedTools[target.lineIndex]
 		case "pending":
@@ -1113,22 +1242,29 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	}
 	switch target.kind {
 	case "thinking":
-		m.expandedThinking[target.lineIndex] = !m.expandedThinking[target.lineIndex]
-		if target.lineIndex == -1 {
-			// Manual toggle on the streaming block: stop auto expand/collapse.
-			m.thinkingTouched = true
-		}
+		m.collapsedThinking[target.lineIndex] = !m.collapsedThinking[target.lineIndex]
 	case "tool":
 		m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
 	case "pending":
 		m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
 	case "subagent":
-		if id := m.subAgentByLine[target.lineIndex]; id != "" {
+		id := target.paneID
+		if id == "" {
+			id = m.subAgentByLine[target.lineIndex]
+		}
+		if id != "" {
 			m.toggleSubPane(id)
 			return m, nil
 		}
 	case "fileview":
-		m.openFileView(target.lineIndex)
+		// Left of the split = filename zone: open the floating viewer.
+		// At or right of it: expand/collapse the output in place.
+		if msg.X-1 < target.splitX {
+			m.openFileView(target.lineIndex)
+		} else {
+			m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
+			m.updateViewportStreaming()
+		}
 		return m, nil
 	}
 	m.updateViewportStreaming()
@@ -1203,7 +1339,7 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 	switch result.Action {
 	case slash.ActionShowSessions:
 		m.openOverlay(overlaySession)
-		m.sessionIndex = 0
+		m.sessionIndex = m.defaultSessionIndex()
 		return m, m.loadSessionsCmd()
 	case slash.ActionShowModes:
 		m.openOverlay(overlayMode)
@@ -1431,7 +1567,7 @@ func (m Model) handlePendingConfirm() (tea.Model, tea.Cmd) {
 				m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("error: %s", err.Error()), true)
 			}
 		} else {
-			m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("wrote %s", pending.Path)})
+			m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("已写入 %s", pending.Path)})
 			m.recordChange(appliedWriteChange(pending))
 			if pending.ToolUseID != "" {
 				m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("wrote %s", pending.Path), false)
@@ -1443,7 +1579,7 @@ func (m Model) handlePendingConfirm() (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "Cancel":
-		m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("cancelled write to %s", pending.Path)})
+		m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("已取消写入 %s", pending.Path)})
 		if pending.ToolUseID != "" {
 			m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("cancelled write to %s", pending.Path), false)
 			return m.startAgentContinue()
@@ -1451,7 +1587,7 @@ func (m Model) handlePendingConfirm() (tea.Model, tea.Cmd) {
 		return m, nil
 	case "Custom input":
 		// Cancel pending, close overlay, let user type freely — no continuation
-		m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("cancelled write to %s", pending.Path)})
+		m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("已取消写入 %s", pending.Path)})
 		if pending.ToolUseID != "" {
 			m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("cancelled write to %s", pending.Path), false)
 		}
@@ -1465,7 +1601,7 @@ func (m Model) handlePendingCancel() {
 	if m.pending != nil {
 		path = m.pending.Path
 	}
-	m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("cancelled write to %s", path)})
+	m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("已取消写入 %s", path)})
 	if m.pending != nil && m.pending.ToolUseID != "" {
 		m.state.UpdateToolResult(m.pending.ToolUseID, fmt.Sprintf("cancelled write to %s", path), false)
 	}
@@ -1890,6 +2026,22 @@ func (m Model) renderConfigPrompt(label, hint string) string {
 	}, "\n"))
 }
 
+// defaultSessionIndex 默认选中第一条历史（索引 1）；无历史时停在 "new session"（索引 0）。
+func (m Model) defaultSessionIndex() int {
+	if len(m.sessionList) > 0 {
+		return 1
+	}
+	return 0
+}
+
+// sessionVisibleCount 计算浮层里能完整显示的会话条数（每条占 2 行）。
+// 固定开销 = 状态栏 + 输入框 + 上下 padding 2 行 + 标题 + "new session" + 空行；
+// 高度未知或过小时至少显示 3 条。
+func (m Model) sessionVisibleCount() int {
+	overhead := statusBarHeight + inputBoxHeight + 5
+	return max(3, (m.height-overhead)/2)
+}
+
 func (m Model) renderSessionList() string {
 	items := make([]string, 0, len(m.sessionList)*2+4)
 	items = append(items, styleBold.Render("Sessions (↑↓ select, Enter confirm, Esc/q cancel):"))
@@ -1906,7 +2058,16 @@ func (m Model) renderSessionList() string {
 	if len(m.sessionList) == 0 {
 		items = append(items, styleDim.Render("  No saved sessions"))
 	} else {
-		for i, sess := range m.sessionList {
+		// 历史过多时只渲染选中项附近的窗口，避免超出屏幕
+		visible := m.sessionVisibleCount()
+		n := len(m.sessionList)
+		start := 0
+		if n > visible {
+			start = min(max(m.sessionIndex-1-visible/2, 0), n-visible)
+		}
+		end := min(start+visible, n)
+		for i := start; i < end; i++ {
+			sess := m.sessionList[i]
 			displayIdx := i + 1
 			isSelected := displayIdx == m.sessionIndex
 			prefix := "  "
