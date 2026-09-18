@@ -1,0 +1,466 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"tiny-code/internal/safety"
+	"tiny-code/internal/session"
+	"tiny-code/internal/slash"
+)
+
+// --- normal key handling (no overlay active) ---
+
+func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyCtrlC:
+		return m, tea.Quit
+	case tea.KeyCtrlL:
+		// Force a full repaint, keeping input and history (Claude Code Ctrl+L).
+		m.applyLayout()
+		return m, tea.ClearScreen
+	case tea.KeyShiftTab:
+		if !m.busy && m.input.Value() == "" {
+			m.updateMode(string(safety.NextMode(m.state.Mode)))
+			return m, nil
+		}
+	case tea.KeyEsc:
+		if m.cancel != nil {
+			m.cancel()
+			m.cancel = nil
+			m.busy = false
+			m.interrupted = true
+			// Persist whatever already streamed in so the partial answer
+			// survives (and the frozen streaming block doesn't linger).
+			m.flushStreamingLine()
+			m.state.Interrupted = true
+			m.appendLine(session.Line{Type: "system", Content: "[interrupt] cancelled"})
+			m.refreshStatus("interrupted")
+			m.announceQueued()
+			return m, nil
+		}
+		if m.slashOpen {
+			m.closeSlashCompletion()
+			return m, nil
+		}
+		if m.floatOpen() {
+			m.closeFloatPanes()
+			return m, nil
+		}
+		// Double-Esc clears the input (first Esc does nothing here).
+		now := time.Now()
+		if now.Sub(m.lastEscAt) < 500*time.Millisecond && strings.TrimSpace(m.input.Value()) != "" {
+			m.input.SetValue("")
+			m.historyIdx = len(m.history)
+		}
+		m.lastEscAt = now
+		return m, nil
+	case tea.KeyUp:
+		if m.handleHistoryUp() {
+			return m, nil
+		}
+		m.viewport.LineUp(1)
+		return m, nil
+	case tea.KeyDown:
+		if m.handleHistoryDown() {
+			return m, nil
+		}
+		m.viewport.LineDown(1)
+		return m, nil
+	case tea.KeyPgUp:
+		m.viewport.HalfPageUp()
+		return m, nil
+	case tea.KeyPgDown:
+		m.viewport.HalfPageDown()
+		return m, nil
+	case tea.KeyEnter:
+		return m.handleEnterKey()
+	case tea.KeyCtrlT:
+		if m.overlay == overlayTodo {
+			m.closeOverlay()
+			return m, nil
+		}
+		m.overlay = overlayTodo
+		return m, nil
+	}
+	// Editing keys end a history-browsing session.
+	switch msg.Type {
+	case tea.KeyRunes, tea.KeySpace, tea.KeyBackspace, tea.KeyDelete, tea.KeyCtrlW, tea.KeyCtrlU, tea.KeyCtrlK:
+		m.historyIdx = len(m.history)
+	}
+	// Pass unhandled keys to input for typing. The input keeps full readline
+	// editing (←/→ word jumps via ctrl+b/f style bindings, ctrl+a/e home/end,
+	// ctrl+k/u/w cut, ctrl+v paste, terminal-native copy via mouse selection).
+	// Only ↑/↓ and PgUp/PgDn are reserved above for history scrolling.
+	if msg.Type == tea.KeyRunes && msg.Paste {
+		msg.Runes = sanitizePastedRunes(msg.Runes)
+	}
+	// Strip SGR mouse-sequence remnants. When a mouse report (e.g. wheel
+	// "ESC[<64;156;19M") is split across reads — common over remote/relay
+	// terminals — the ESC parses as Esc and the body types into the input as
+	// garbage like "[<64;156;19M". The body can also arrive merged with the
+	// user's next keystrokes in one message ("[<64;102;20Mhello"), so the
+	// remnant is stripped as a prefix and only the remainder is typed.
+	if msg.Type == tea.KeyRunes {
+		s := string(msg.Runes)
+		if rest, matched, terminated := stripMouseRemnant(s, m.mouseJunkActive); matched {
+			m.mouseJunkActive = !terminated
+			if rest == "" {
+				return m, nil
+			}
+			msg.Runes = []rune(rest)
+		} else {
+			m.mouseJunkActive = false // not a continuation after all
+		}
+	}
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(msg)
+	m.refreshCompletion()
+	return m, cmd
+}
+
+// stripMouseRemnant removes a leading SGR mouse-report body from s. Such a
+// remnant is what's left of "ESC[<b;x;yM" when the ESC is parsed as a separate
+// Esc key: "[<b;x;y" prefix (midSequence=false) or a bare continuation
+// "b;x;y" (midSequence=true, from a previous incomplete chunk). It returns
+// the remaining text after the remnant, whether s started like one, and
+// whether the terminating M/m was seen (false means more chunks may follow).
+func stripMouseRemnant(s string, midSequence bool) (rest string, matched bool, terminated bool) {
+	body := s
+	if !midSequence {
+		if len(s) < 3 || !strings.HasPrefix(s, "[<") {
+			return s, false, false
+		}
+		body = s[2:]
+	}
+	if body == "" {
+		return s, false, false
+	}
+	for i, r := range body {
+		if r == 'M' || r == 'm' {
+			return body[i+1:], true, true
+		}
+		if r != ';' && (r < '0' || r > '9') {
+			return s, false, false
+		}
+	}
+	// Ran to the end without a terminator: incomplete remnant, swallow and
+	// wait for the next chunk.
+	return "", true, false
+}
+
+// sanitizePastedRunes flattens a bracketed paste for the single-line input:
+// newlines/carriage returns become spaces and other control bytes are dropped,
+// so a multi-line paste can never garble the input box.
+func sanitizePastedRunes(runes []rune) []rune {
+	out := make([]rune, 0, len(runes))
+	for _, r := range runes {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			out = append(out, ' ')
+		case r >= 0x20:
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// toggleMouse flips mouse capture: on = click/wheel interaction, off = the
+// terminal's native text selection and copy work again.
+func (m *Model) toggleMouse() tea.Cmd {
+	m.mouseEnabled = !m.mouseEnabled
+	m.refreshStatus("")
+	if m.mouseEnabled {
+		m.appendLine(session.Line{Type: "system", Content: "mouse capture on — click & wheel active (/mouse to toggle)"})
+		return func() tea.Msg { return tea.EnableMouseCellMotion() }
+	}
+	m.appendLine(session.Line{Type: "system", Content: "mouse capture off — native select/copy restored; scroll with ↑/↓ PgUp/PgDn (/mouse to toggle)"})
+	return func() tea.Msg { return tea.DisableMouse() }
+}
+
+// announceQueued surfaces queued submissions that a failed/interrupted turn
+// left pending, so they can't be silently forgotten.
+func (m *Model) announceQueued() {
+	if len(m.queue) > 0 {
+		m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("队列中还有 %d 条输入，将在下一回合结束时自动发送", len(m.queue))})
+	}
+}
+
+// rememberInput records a submitted prompt in the recall history (newest
+// last), deduplicating consecutive repeats and capping the length.
+func (m *Model) rememberInput(v string) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return
+	}
+	if len(m.history) > 0 && m.history[len(m.history)-1] == v {
+		return
+	}
+	m.history = append(m.history, v)
+	if len(m.history) > 100 {
+		m.history = m.history[len(m.history)-100:]
+	}
+	m.historyIdx = len(m.history)
+}
+
+// rememberQueueInput records queued submissions so ↑ finds them too.
+func (m *Model) rememberQueueInput(v string) {
+	m.rememberInput(v)
+}
+
+// handleHistoryUp recalls the previous history entry. Returns false when the
+// key should keep scrolling the viewport (input non-empty and not browsing).
+func (m *Model) handleHistoryUp() bool {
+	browsing := m.historyIdx < len(m.history)
+	if !browsing && strings.TrimSpace(m.input.Value()) != "" {
+		return false
+	}
+	if len(m.history) == 0 {
+		return true // nothing to recall; swallow the key so typing flows on
+	}
+	if !browsing {
+		m.historyDraft = m.input.Value()
+		m.historyIdx = len(m.history)
+	}
+	if m.historyIdx > 0 {
+		m.historyIdx--
+		m.input.SetValue(m.history[m.historyIdx])
+		m.input.CursorEnd()
+	}
+	return true
+}
+
+// handleHistoryDown walks forward through history, restoring the draft at the
+// end. Returns false when not browsing so the key scrolls the viewport.
+func (m *Model) handleHistoryDown() bool {
+	if m.historyIdx >= len(m.history) {
+		return false
+	}
+	m.historyIdx++
+	if m.historyIdx == len(m.history) {
+		m.input.SetValue(m.historyDraft)
+	} else {
+		m.input.SetValue(m.history[m.historyIdx])
+	}
+	m.input.CursorEnd()
+	return true
+}
+
+// --- Enter key handling ---
+
+func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
+	// Enter with the completion popup open commits the highlighted suggestion
+	// first, so "/m" + Enter runs the selected /mode or /model instead of
+	// submitting the raw prefix, and an @path mention completes before send.
+	if m.slashOpen && len(m.slashSuggestions) > 0 {
+		m.applyCurrentSuggestion()
+	}
+	emptyInput := strings.TrimSpace(m.input.Value()) == ""
+	// Streaming thinking stays toggleable while the agent runs (this is when
+	// users most often want to hide the live thinking text or peek at it —
+	// it starts expanded, zcode style).
+	if m.pending == nil && emptyInput && m.busy && m.thinkingContent != "" {
+		m.collapsedThinking[-1] = !m.collapsedThinking[-1]
+		m.updateViewportStreaming()
+		return m, nil
+	}
+	// Tool/thinking expansion when input is empty
+	if !m.busy && m.pending == nil && emptyInput {
+		lines := m.manager.CurrentLines()
+		if len(lines) > 0 && m.viewport.AtBottom() {
+			// Try thinking expansion first (more specific)
+			for i := len(lines) - 1; i >= 0; i-- {
+				if lines[i].Type == "assistant" && lines[i].Thinking != "" {
+					m.collapsedThinking[i] = !m.collapsedThinking[i]
+					m.updateViewportStreaming()
+					return m, nil
+				}
+			}
+			// Then try tool expansion (file tools open the floating viewer)
+			for i := len(lines) - 1; i >= 0; i-- {
+				if lines[i].Type == "tool" {
+					if isFileTool(lines[i].ToolName) && !lines[i].Failed {
+						m.openFileView(i)
+					} else {
+						m.expandedTools[i] = !m.expandedTools[i]
+					}
+					m.updateViewportStreaming()
+					return m, nil
+				}
+			}
+		}
+	}
+
+	value := strings.TrimSpace(m.input.Value())
+
+	if m.busy {
+		// Queue submissions while the agent works (Claude Code semantics):
+		// they are sent one per finished turn instead of being dropped.
+		if value != "" {
+			m.queue = append(m.queue, value)
+			m.rememberInput(value)
+			m.appendLine(session.Line{Type: "system", Content: "已排队，当前回合结束后发送：" + value})
+			m.closeSlashCompletion()
+			m.input.SetValue("")
+		}
+		return m, nil
+	}
+
+	if value == "" {
+		return m, nil
+	}
+
+	// Handle slash commands
+	if strings.HasPrefix(value, "/") {
+		result := slash.Handle(value, m.state.Mode)
+		if result.Handled {
+			return m.handleSlashResult(value, result)
+		}
+	}
+
+	// Regular input - run through agent
+	return m.startAgent(value)
+}
+
+// --- mouse handling ---
+
+// handleMouse routes mouse input: wheel scrolls the pane under the cursor
+// (main chat or floating pane), and clicks toggle collapsible blocks —
+// thinking, tool output, a sub_agent line which opens/closes its floating
+// replay pane, or a file tool card which opens/closes the floating file
+// viewer.
+func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if !m.mouseEnabled {
+		return m, nil
+	}
+	// Wheel events come through as press + wheel buttons.
+	if msg.Action == tea.MouseActionPress {
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			m.scrollAt(msg.X, -3)
+			return m, nil
+		case tea.MouseButtonWheelDown:
+			m.scrollAt(msg.X, 3)
+			return m, nil
+		}
+	}
+	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+	if m.overlay != overlayNone {
+		return m, nil
+	}
+	// Clicks right of the main viewport belong to the floating pane. The file
+	// viewer has no inner toggles (its rows are plain content), so clicks are
+	// only meaningful in a sub-agent replay pane.
+	if m.floatOpen() && msg.X >= m.width-m.floatPaneWidth() {
+		pane := m.activePane()
+		if pane == nil {
+			return m, nil
+		}
+		vr := msg.Y - 2 // status bar + pane header
+		if vr < 0 || vr >= pane.vp.Height {
+			return m, nil
+		}
+		target, ok := pane.targets[vr+pane.vp.YOffset]
+		if !ok {
+			return m, nil
+		}
+		switch target.kind {
+		case "thinking":
+			pane.collapsedThinking[target.lineIndex] = !pane.collapsedThinking[target.lineIndex]
+		case "tool":
+			pane.expandedTools[target.lineIndex] = !pane.expandedTools[target.lineIndex]
+		case "pending":
+			pane.expandedTools[target.lineIndex] = !pane.expandedTools[target.lineIndex]
+		}
+		pane.repaint(max(20, pane.vp.Width), false)
+		return m, nil
+	}
+	cl, ok := m.contentLineAt(msg.X, msg.Y)
+	if !ok {
+		return m, nil
+	}
+	target, ok := m.toggleTargets[cl]
+	if !ok {
+		return m, nil
+	}
+	switch target.kind {
+	case "thinking":
+		m.collapsedThinking[target.lineIndex] = !m.collapsedThinking[target.lineIndex]
+	case "tool":
+		m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
+	case "pending":
+		m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
+	case "subagent":
+		id := target.paneID
+		if id == "" {
+			id = m.subAgentByLine[target.lineIndex]
+		}
+		if id != "" {
+			m.toggleSubPane(id)
+			return m, nil
+		}
+	case "fileview":
+		// Left of the split = filename zone: open the floating viewer.
+		// At or right of it: expand/collapse the output in place.
+		if msg.X-1 < target.splitX {
+			m.openFileView(target.lineIndex)
+		} else {
+			m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
+			m.updateViewportStreaming()
+		}
+		return m, nil
+	}
+	m.updateViewportStreaming()
+	return m, nil
+}
+
+// scrollAt scrolls the main viewport or the floating pane depending on which
+// half of the terminal the wheel event landed in.
+func (m *Model) scrollAt(x, lines int) {
+	if m.floatOpen() && x >= m.width-m.floatPaneWidth() {
+		if fv := m.fileView; fv != nil {
+			if lines < 0 {
+				fv.vp.LineUp(-lines)
+			} else {
+				fv.vp.LineDown(lines)
+			}
+			return
+		}
+		if pane := m.activePane(); pane != nil {
+			if lines < 0 {
+				pane.vp.LineUp(-lines)
+			} else {
+				pane.vp.LineDown(lines)
+			}
+		}
+		return
+	}
+	if lines < 0 {
+		m.viewport.LineUp(-lines)
+	} else {
+		m.viewport.LineDown(lines)
+	}
+}
+
+// contentLineAt maps a terminal click position (0-based X/Y as delivered by
+// tea.MouseMsg) to the viewport content line index. The screen layout is:
+//
+//	row 0            -> status bar
+//	rows 1..Height   -> viewport body (left border at col 0, content at col 1)
+//
+// It returns false when the click falls outside the viewport body.
+func (m Model) contentLineAt(x, y int) (int, bool) {
+	vr := y - 1
+	if vr < 0 || vr >= m.viewport.Height {
+		return 0, false
+	}
+	if x < 1 {
+		return 0, false
+	}
+	return vr + m.viewport.YOffset, true
+}

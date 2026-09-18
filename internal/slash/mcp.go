@@ -33,10 +33,15 @@ type MCPCommand struct {
 	Provider MCPProvider
 }
 
-func (c *MCPCommand) Name() string        { return "/mcp" }
-func (c *MCPCommand) Usage() string       { return "/mcp [server|reconnect <server>|refresh]" }
-func (c *MCPCommand) Description() string { return "show MCP servers, reconnect or refresh tools" }
-func (c *MCPCommand) Aliases() []string   { return nil }
+func (c *MCPCommand) Name() string  { return "/mcp" }
+func (c *MCPCommand) Usage() string { return "/mcp [server|reconnect <server>|refresh]" }
+func (c *MCPCommand) Description() string {
+	return "查看 MCP 服务器、重连或刷新工具目录"
+}
+func (c *MCPCommand) Aliases() []string { return nil }
+func (c *MCPCommand) Match(input string) bool {
+	return matchName(input, "/mcp")
+}
 
 func (c *MCPCommand) Handle(input string) Result {
 	trimmed := strings.TrimSpace(input)

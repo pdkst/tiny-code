@@ -13,7 +13,7 @@ import (
 func TestSubAgentToolUsesDelegate(t *testing.T) {
 	root := t.TempDir()
 	sub := NewSubAgentTool(NewFileTool(safety.NewChecker(root, "read", nil, nil)))
-	sub.Delegate = func(ctx context.Context, task string) (string, error) {
+	sub.Delegate = func(ctx context.Context, task, agentType string) (string, error) {
 		return "report for " + task, nil
 	}
 
@@ -25,8 +25,21 @@ func TestSubAgentToolUsesDelegate(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 
+	// RunType passes the subagent_type through to the delegate.
+	var gotType string
+	sub.Delegate = func(ctx context.Context, task, agentType string) (string, error) {
+		gotType = agentType
+		return "typed report", nil
+	}
+	if _, err := sub.RunType(context.Background(), "x", "explore"); err != nil {
+		t.Fatalf("RunType returned error: %v", err)
+	}
+	if gotType != "explore" {
+		t.Fatalf("expected agentType explore, got %q", gotType)
+	}
+
 	// Delegate errors surface to the caller instead of a canned success.
-	sub.Delegate = func(ctx context.Context, task string) (string, error) {
+	sub.Delegate = func(ctx context.Context, task, agentType string) (string, error) {
 		return "", errors.New("boom")
 	}
 	if _, err := sub.Run(context.Background(), "anything"); err == nil {
@@ -52,9 +65,9 @@ func TestSubAgentTool2BackgroundDispatch(t *testing.T) {
 	root := t.TempDir()
 	sub := NewSubAgentTool(NewFileTool(safety.NewChecker(root, "read", nil, nil)))
 	var dispatched string
-	sub.StartBackground = func(ctx context.Context, task string) (string, error) {
+	sub.StartBackground = func(ctx context.Context, task, agentType string) (string, error) {
 		dispatched = task
-		handle := sub.StartTask("sub-1", task)
+		handle := sub.StartTask("sub-1", task, agentType)
 		go handle.Finish("background report", nil)
 		return "sub-1", nil
 	}
@@ -73,7 +86,7 @@ func TestSubAgentTool2BackgroundDispatch(t *testing.T) {
 	}
 
 	// Explicit sync path blocks on Delegate.
-	sub.Delegate = func(ctx context.Context, task string) (string, error) {
+	sub.Delegate = func(ctx context.Context, task, agentType string) (string, error) {
 		return "sync report", nil
 	}
 	res, err = tool.Execute(context.Background(), map[string]string{"task": "manual", "run_in_background": "false"})
@@ -94,7 +107,7 @@ func TestSubAgentTool2BackgroundDispatch(t *testing.T) {
 func TestTaskOutputWaitsAndReports(t *testing.T) {
 	root := t.TempDir()
 	sub := NewSubAgentTool(NewFileTool(safety.NewChecker(root, "read", nil, nil)))
-	handle := sub.StartTask("sub-x", "do things")
+	handle := sub.StartTask("sub-x", "do things", "")
 	go func() {
 		time.Sleep(20 * time.Millisecond)
 		handle.Finish("all done: found 3 files", nil)
@@ -112,7 +125,7 @@ func TestTaskOutputWaitsAndReports(t *testing.T) {
 func TestTaskOutputTimesOutAndLists(t *testing.T) {
 	root := t.TempDir()
 	sub := NewSubAgentTool(NewFileTool(safety.NewChecker(root, "read", nil, nil)))
-	handle := sub.StartTask("sub-y", "long task")
+	handle := sub.StartTask("sub-y", "long task", "")
 	tool := &TaskOutputTool{sub: sub}
 
 	// Single running task: omitted task_id waits for it and reports progress.

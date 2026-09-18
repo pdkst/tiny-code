@@ -17,23 +17,30 @@ type OpenAIClient struct {
 }
 
 type openAIRequest struct {
-	Model       string           `json:"model"`
-	Messages    []openAIMessage  `json:"messages"`
-	Temperature float64          `json:"temperature"`
-	MaxTokens   int              `json:"max_tokens,omitempty"`
-	Stream      bool             `json:"stream"`
-	Tools       []openAITool     `json:"tools,omitempty"`
+	Model       string          `json:"model"`
+	Messages    []openAIMessage `json:"messages"`
+	Temperature float64         `json:"temperature"`
+	MaxTokens   int             `json:"max_tokens,omitempty"`
+	Stream      bool            `json:"stream"`
+	Tools       []openAITool    `json:"tools,omitempty"`
 }
 
 type openAIChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content   string             `json:"content"`
-			ReasoningContent string       `json:"reasoning_content"`
-			ToolCalls []openAIToolCallDelta `json:"tool_calls,omitempty"`
+			Content          string                `json:"content"`
+			ReasoningContent string                `json:"reasoning_content"`
+			ToolCalls        []openAIToolCallDelta `json:"tool_calls,omitempty"`
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
+	// Usage appears on the final chunk for providers that report it
+	// (OpenAI with stream_options.include_usage, plus most compatible
+	// gateways); absent fields leave the zero value.
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage,omitempty"`
 }
 
 type openAIToolCallDelta struct {
@@ -87,6 +94,7 @@ func (c *OpenAIClient) Stream(ctx context.Context, req Request, handler func(Eve
 	var textContent strings.Builder
 	var thinkingContent strings.Builder
 	var stopReason string
+	var usage Usage
 
 	parseErr := parseSSE(resp.Body, func(data string) error {
 		if strings.TrimSpace(data) == "[DONE]" {
@@ -95,6 +103,9 @@ func (c *OpenAIClient) Stream(ctx context.Context, req Request, handler func(Eve
 		var chunk openAIChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			return nil
+		}
+		if chunk.Usage != nil {
+			usage = Usage{InputTokens: chunk.Usage.PromptTokens, OutputTokens: chunk.Usage.CompletionTokens}
 		}
 		for _, choice := range chunk.Choices {
 			// Reasoning content delta (thinking)
@@ -142,6 +153,7 @@ func (c *OpenAIClient) Stream(ctx context.Context, req Request, handler func(Eve
 		TextContent:     textContent.String(),
 		ThinkingContent: thinkingContent.String(),
 		StopReason:      stopReason,
+		Usage:           usage,
 	}
 	// Convert accumulated tool calls
 	for i := 0; i < len(toolCallAccum); i++ {

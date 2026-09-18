@@ -5,13 +5,20 @@ import (
 	"strings"
 )
 
-// AgentCommand handles /agent persona show and switching.
+// AgentCommand handles /agent persona show and switching. The same agent
+// definitions pool doubles as the sub_agent subagent_type selection, so the
+// listing doubles as the type catalog (Claude Code style).
 type AgentCommand struct{}
 
-func (c *AgentCommand) Name() string        { return "/agent" }
-func (c *AgentCommand) Usage() string       { return "/agent [name]" }
-func (c *AgentCommand) Description() string { return "show or switch agent persona" }
-func (c *AgentCommand) Aliases() []string   { return nil }
+func (c *AgentCommand) Name() string  { return "/agent" }
+func (c *AgentCommand) Usage() string { return "/agent [名称]" }
+func (c *AgentCommand) Description() string {
+	return "切换主对话人设（列表同时是 sub_agent 可用类型）"
+}
+func (c *AgentCommand) Aliases() []string { return []string{"/agents"} }
+func (c *AgentCommand) Match(input string) bool {
+	return matchName(input, "/agent")
+}
 
 func (c *AgentCommand) Handle(input string) Result {
 	trimmed := strings.TrimSpace(input)
@@ -39,7 +46,7 @@ func (c *AgentCommand) Handle(input string) Result {
 func (c *AgentCommand) Complete(input string) []Suggestion {
 	if strings.TrimSpace(input) == "/agent" {
 		return []Suggestion{
-			{Value: "/agent", Display: "/agent <name>", Description: "show or switch agent persona"},
+			{Value: "/agent", Display: "/agent <名称>", Description: c.Description()},
 		}
 	}
 	return nil

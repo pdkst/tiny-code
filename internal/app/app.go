@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"tiny-code/internal/agent"
 	"tiny-code/internal/agentsmd"
@@ -30,6 +31,7 @@ type Runtime struct {
 	Shell   *tools.ShellTool
 	Checker *safety.Checker
 	MCP     *mcp.Manager
+	Todos   *tools.TodoStore
 	// Skills re-discovers skills live so /skill and the agent see fresh data.
 	Skills func() []skill.Skill
 }
@@ -79,15 +81,66 @@ func Bootstrap(ctx context.Context, configPath string, overrides config.Override
 	syncMCPTools(registry, mcpManager)
 	wireSlashProviders(cfg, mcpManager, registry, skills)
 	slash.SetWorkspaceProvider(func() string { return cfg.Workspace.Root })
+	// 自定义提示词命令（.tinycode/commands/*.md，项目覆盖用户），启动扫描。
+	slash.LoadCustomCommands(cfg.Workspace.Root)
+	slash.SetTodosProvider(func() []slash.TodoEntry {
+		entries := make([]slash.TodoEntry, 0)
+		for _, it := range todos.Items() {
+			entries = append(entries, slash.TodoEntry{Content: it.Content, Status: it.Status})
+		}
+		return entries
+	})
+	slash.SetRuntimeInfoProvider(func() slash.RuntimeInfo {
+		info := slash.RuntimeInfo{
+			Provider:  cfg.Provider.Type,
+			Model:     state.Model,
+			Agent:     cfg.Agent.Name,
+			Mode:      state.Mode,
+			Workspace: cfg.Workspace.Root,
+			Messages:  len(state.Messages),
+			TokensIn:  state.UsageIn,
+			TokensOut: state.UsageOut,
+			Requests:  state.Requests,
+			Skills:    len(skills()),
+		}
+		for _, it := range todos.Items() {
+			info.TodoTotal++
+			if it.Status == "completed" {
+				info.TodoDone++
+			}
+		}
+		for _, st := range mcpManager.Status() {
+			info.MCPTotal++
+			if st.State == "connected" {
+				info.MCPHealthy++
+			}
+		}
+		return info
+	})
 
 	currentModel := cfg.CurrentModel()
+	// sub_agent 的 subagent_type 目录随 agent 池（agents.json + agents/*.md）
+	// 实时刷新，定义改动即时生效。
+	if subTool, ok := registry.Get("sub_agent"); ok {
+		if typed, isTyped := subTool.(*tools.SubAgentTool2); isTyped {
+			typed.TypesFunc = func() []tools.AgentTypeInfo {
+				defs := cfg.AgentList()
+				infos := make([]tools.AgentTypeInfo, 0, len(defs))
+				for _, def := range defs {
+					infos = append(infos, tools.AgentTypeInfo{Name: def.Name, Description: def.Description})
+				}
+				return infos
+			}
+		}
+	}
 	ag := agent.New(agent.Dependencies{
-		Client:   client,
-		Files:    files,
-		Shell:    shell,
-		SubAgent: subAgent,
-		Registry: registry,
-		Logger:   logr,
+		Client:    client,
+		Files:     files,
+		Shell:     shell,
+		SubAgent:  subAgent,
+		Registry:  registry,
+		Logger:    logr,
+		AgentDefs: func() []config.AgentDef { return cfg.AgentList() },
 		SystemPrompt: func() string {
 			prompt := cfg.AgentPrompt()
 			// Workspace instructions (AGENTS.md) are re-read per round so
@@ -98,6 +151,9 @@ func Bootstrap(ctx context.Context, configPath string, overrides config.Override
 			if section := skill.PromptSection(skills()); section != "" {
 				prompt = prompt + "\n\n" + section
 			}
+			if section := agentTypesSection(cfg.AgentList()); section != "" {
+				prompt = prompt + "\n\n" + section
+			}
 			return prompt
 		},
 		MaxTokens:   currentModel.MaxTokens,
@@ -106,7 +162,7 @@ func Bootstrap(ctx context.Context, configPath string, overrides config.Override
 	logr.Infof("runtime bootstrapped provider=%s model=%s workspace=%s skills=%d mcp_servers=%d",
 		cfg.Provider.Type, cfg.Model.Name, cfg.Workspace.Root, len(skills()), len(mcpManager.Status()))
 	_ = ctx
-	return &Runtime{Config: cfg, Logger: logr, Session: state, Store: store, Manager: manager, Agent: ag, Files: files, Shell: shell, Checker: checker, MCP: mcpManager, Skills: skills}, nil
+	return &Runtime{Config: cfg, Logger: logr, Session: state, Store: store, Manager: manager, Agent: ag, Files: files, Shell: shell, Checker: checker, MCP: mcpManager, Todos: todos, Skills: skills}, nil
 }
 
 // syncMCPTools registers one adapter per discovered MCP tool plus the shared
@@ -217,6 +273,25 @@ func catalogResources(mcpManager *mcp.Manager, server string) []string {
 
 func catalogPrompts(mcpManager *mcp.Manager, server string) []string {
 	return mcpManager.CatalogPrompts(server)
+}
+
+// agentTypesSection renders the system-prompt appendix listing the sub_agent
+// subagent_type catalog, so the model picks a fitting type when delegating.
+// Returns "" when the pool is empty.
+func agentTypesSection(defs []config.AgentDef) string {
+	if len(defs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Sub-agent types\nThe sub_agent tool takes a subagent_type parameter; pick the type matching the task (omit it for the general-purpose default):\n")
+	for _, def := range defs {
+		b.WriteString("- " + def.Name)
+		if def.Description != "" {
+			b.WriteString(": " + def.Description)
+		}
+		b.WriteString("\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func ensureRuntimeDirs(root string) error {

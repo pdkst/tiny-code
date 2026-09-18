@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"tiny-code/internal/config"
 	"tiny-code/internal/llm"
@@ -25,6 +28,10 @@ type Dependencies struct {
 	// round so /agent switching takes effect without restarting; when nil (or
 	// empty) the built-in default persona is used.
 	SystemPrompt func() string
+	// AgentDefs returns the live agent pool used to resolve sub_agent's
+	// subagent_type (persona, tool whitelist and model per definition). nil or
+	// an unknown type falls back to the built-in default sub-agent.
+	AgentDefs func() []config.AgentDef
 	// Generation parameters resolved from config; fall back to sane defaults
 	// when unset so the agent still works in tests and minimal assemblies.
 	MaxTokens   int
@@ -75,6 +82,7 @@ type SubAgentEvent struct {
 	ID         string `json:"id"`
 	Kind       string `json:"kind"` // start | thinking | text | tool | error | done
 	Task       string `json:"task,omitempty"`
+	AgentType  string `json:"agentType,omitempty"`
 	Text       string `json:"text,omitempty"`
 	ToolName   string `json:"toolName,omitempty"`
 	ToolInput  string `json:"toolInput,omitempty"`
@@ -108,17 +116,114 @@ func New(deps Dependencies) *Agent {
 }
 
 func (a *Agent) Run(ctx context.Context, state *session.State, input string, onTool func(ToolCall), emit func(string) error) error {
-	state.Append("user", input)
-
-	// Backward-compatible: try @-prefix / !-prefix manual tool invocation first
-	if handled, err := a.tryTool(ctx, input, onTool, emit); handled || err != nil {
-		if err != nil {
-			state.Append("assistant", err.Error())
+	// Backward-compatible: @-prefix / !-prefix manual tool invocations run the
+	// tool directly with the raw input; everything else goes through the
+	// agentic loop with @file mentions expanded into quoted file content.
+	if isManualToolInput(input) {
+		state.Append("user", input)
+		if handled, err := a.tryTool(ctx, input, onTool, emit); handled || err != nil {
+			if err != nil {
+				state.Append("assistant", err.Error())
+			}
+			return err
 		}
-		return err
+		return nil
 	}
 
+	expanded := a.expandMentions(input)
+	state.Append("user", expanded)
+
 	return a.runAgenticLoop(ctx, state, onTool, emit)
+}
+
+// manualToolWords are the @-prefixed direct tool invocations; @ tokens that
+// are not one of these are file mentions.
+var manualToolWords = map[string]bool{
+	"@list": true, "@read": true, "@search": true,
+	"@write": true, "@edit": true, "@subagent": true,
+}
+
+// isManualToolInput reports whether input is a "!" shell or "@<tool>" direct
+// invocation (vs a normal message that may contain @file mentions).
+func isManualToolInput(input string) bool {
+	trimmed := strings.TrimSpace(input)
+	if strings.HasPrefix(trimmed, "!") {
+		return true
+	}
+	head, _, ok := strings.Cut(trimmed, " ")
+	if !ok {
+		head = trimmed
+	}
+	return manualToolWords[strings.ToLower(head)]
+}
+
+// mentionRe matches @path tokens in normal messages (word/path characters
+// only, so "@read" style words and punctuation-adjacent emails don't match).
+var mentionRe = regexp.MustCompile(`(?:^|\s)@([\w.\-/]+)`)
+
+// Mention limits keep one message from flooding the context.
+const (
+	maxMentions     = 8
+	maxMentionLines = 400
+	maxMentionBytes = 16 << 10
+)
+
+// expandMentions replaces @path tokens with quoted file content appended to
+// the message (Claude Code mention semantics): the user's text keeps the
+// @path markers, and each referenced file rides along below it. Relative
+// paths resolve against the workspace root; read failures are noted inline so
+// the model knows the reference couldn't be resolved.
+func (a *Agent) expandMentions(input string) string {
+	if a.deps.Files == nil {
+		return input
+	}
+	matches := mentionRe.FindAllStringSubmatch(input, -1)
+	if len(matches) == 0 {
+		return input
+	}
+	var b strings.Builder
+	b.WriteString(input)
+	seen := map[string]bool{}
+	for _, m := range matches {
+		path := m[1]
+		if manualToolWords[strings.ToLower("@"+path)] || seen[path] {
+			continue
+		}
+		if len(seen) >= maxMentions {
+			b.WriteString("\n\n[引用文件过多，仅展开前 " + fmt.Sprint(maxMentions) + " 个]")
+			break
+		}
+		seen[path] = true
+		if !filepath.IsAbs(path) && a.deps.Files.Workspace() != "" {
+			path = filepath.Join(a.deps.Files.Workspace(), path)
+		}
+		content, err := a.deps.Files.ReadFile(path)
+		if err != nil {
+			fmt.Fprintf(&b, "\n\n[引用文件 %s 读取失败: %v]", m[1], err)
+			continue
+		}
+		content = truncateMentionContent(content)
+		fmt.Fprintf(&b, "\n\n[引用文件 %s]\n%s\n[/引用文件]", m[1], content)
+	}
+	return b.String()
+}
+
+// truncateMentionContent caps a quoted file at maxMentionLines / maxMentionBytes.
+func truncateMentionContent(content string) string {
+	content = strings.TrimRight(content, "\n")
+	if len(content) > maxMentionBytes {
+		content = content[:maxMentionBytes]
+		// Snap back to a rune boundary.
+		for len(content) > 0 && !utf8.RuneStart(content[len(content)-1]) {
+			content = content[:len(content)-1]
+		}
+		content += "\n… [超长截断]"
+	}
+	lines := strings.Split(content, "\n")
+	if len(lines) > maxMentionLines {
+		content = strings.Join(lines[:maxMentionLines], "\n") + fmt.Sprintf("\n… [共 %d 行，仅展开前 %d 行]", len(lines), maxMentionLines)
+	}
+	return content
 }
 
 // Continue resumes the agentic loop after a pending write is resolved.
@@ -176,7 +281,7 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 	var curSubAsync bool
 	var subSeq int
 	if a.deps.SubAgent != nil {
-		a.deps.SubAgent.Delegate = func(taskCtx context.Context, task string) (string, error) {
+		a.deps.SubAgent.Delegate = func(taskCtx context.Context, task, agentType string) (string, error) {
 			subSeq++
 			id := fmt.Sprintf("sub-%d-%d", time.Now().UnixNano(), subSeq)
 			curSubID = id
@@ -189,9 +294,9 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 				}
 				return emit(subAgentEventPrefix + string(data))
 			}
-			return a.runSubAgent(taskCtx, state, task, false, emitEvent)
+			return a.runSubAgent(taskCtx, state, task, agentType, false, emitEvent)
 		}
-		a.deps.SubAgent.StartBackground = func(taskCtx context.Context, task string) (string, error) {
+		a.deps.SubAgent.StartBackground = func(taskCtx context.Context, task, agentType string) (string, error) {
 			subSeq++
 			id := fmt.Sprintf("sub-%d-%d", time.Now().UnixNano(), subSeq)
 			curSubID = id
@@ -204,7 +309,7 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 				}
 				return emit(subAgentEventPrefix + string(data))
 			}
-			handle := a.deps.SubAgent.StartTask(id, task)
+			handle := a.deps.SubAgent.StartTask(id, task, agentType)
 			// The dispatching tool call returns at once, so taskCtx is
 			// canceled when executeToolCall returns — decouple the background
 			// run with its own timeout (interrupting the main run with Esc
@@ -212,7 +317,7 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 			runCtx, cancel := context.WithTimeout(context.WithoutCancel(taskCtx), subAgentToolTimeout)
 			go func() {
 				defer cancel()
-				summary, err := a.runSubAgent(runCtx, state, task, true, emitEvent)
+				summary, err := a.runSubAgent(runCtx, state, task, agentType, true, emitEvent)
 				handle.Finish(summary, err)
 			}()
 			return id, nil
@@ -274,6 +379,9 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 		if err != nil {
 			a.deps.Logger.Errorf("llm stream failed after %s: %v", time.Since(start), err)
 			return err
+		}
+		if resp != nil {
+			state.AddUsage(resp.Usage.InputTokens, resp.Usage.OutputTokens)
 		}
 
 		// No tool calls — save text response and exit loop
@@ -342,16 +450,41 @@ func (a *Agent) runAgenticLoop(ctx context.Context, state *session.State, onTool
 	return nil
 }
 
+// subAgentTools is the default read-only toolset for delegated runs: no
+// sub-agent recursion, no task_output, no workspace mutations.
+func subAgentTools(reg *tools.Registry) *tools.Registry {
+	return reg.Without("sub_agent", "task_output", "write_file", "edit_file", "mkdir", "move", "delete")
+}
+
+// resolveSubAgentDef looks up agentType in the live agent pool. The built-in
+// default ("" or unknown types) has no definition — callers fall back to the
+// built-in prompt and read-only toolset.
+func (a *Agent) resolveSubAgentDef(agentType string) (config.AgentDef, bool) {
+	agentType = strings.TrimSpace(agentType)
+	if agentType == "" || a.deps.AgentDefs == nil {
+		return config.AgentDef{}, false
+	}
+	for _, def := range a.deps.AgentDefs() {
+		if def.Name == agentType {
+			return def, true
+		}
+	}
+	return config.AgentDef{}, false
+}
+
 // runSubAgent executes a delegated task in an isolated agent loop: its own
 // message history, a read-only toolset (no sub_agent recursion, no writes) and
-// a sub-agent system prompt. The final assistant message is returned as the
-// report the parent sees as the tool result. When emitEvent is non-nil, the
-// sub-agent's progress (thinking, text, tool calls) is streamed out so the TUI
-// can replay it in a side pane; background runs are marked in the start event
-// so the TUI keeps their pane alive across the dispatching turn.
-func (a *Agent) runSubAgent(ctx context.Context, parent *session.State, task string, background bool, emitEvent func(SubAgentEvent) error) (string, error) {
+// a sub-agent system prompt. agentType selects a definition from the agent
+// pool (Claude-Code-style): the definition supplies the prompt, optionally a
+// tool whitelist (still minus recursion/writes) and optionally an overriding
+// model. The final assistant message is returned as the report the parent sees
+// as the tool result. When emitEvent is non-nil, the sub-agent's progress
+// (thinking, text, tool calls) is streamed out so the TUI can replay it in a
+// side pane; background runs are marked in the start event so the TUI keeps
+// their pane alive across the dispatching turn.
+func (a *Agent) runSubAgent(ctx context.Context, parent *session.State, task, agentType string, background bool, emitEvent func(SubAgentEvent) error) (string, error) {
 	if emitEvent != nil {
-		_ = emitEvent(SubAgentEvent{Kind: "start", Task: task, Background: background})
+		_ = emitEvent(SubAgentEvent{Kind: "start", Task: task, AgentType: agentType, Background: background})
 	}
 	defer func() {
 		if emitEvent != nil {
@@ -364,17 +497,34 @@ func (a *Agent) runSubAgent(ctx context.Context, parent *session.State, task str
 	if a.deps.Registry == nil {
 		return "", fmt.Errorf("tool registry not available")
 	}
+	prompt := SubAgentSystemPrompt
+	model := parent.Model
+	registry := subAgentTools(a.deps.Registry)
+	def, ok := a.resolveSubAgentDef(agentType)
+	if ok {
+		if strings.TrimSpace(def.Prompt) != "" {
+			prompt = def.Prompt
+		}
+		if strings.TrimSpace(def.Model) != "" {
+			model = strings.TrimSpace(def.Model)
+		}
+		if len(def.Tools) > 0 {
+			// Whitelist wins, but recursion and write tools stay excluded no
+			// matter what the definition lists.
+			registry = a.deps.Registry.With(def.Tools...).Without("sub_agent", "task_output", "write_file", "edit_file", "mkdir", "move", "delete")
+		}
+	}
 	sub := &Agent{
 		deps: Dependencies{
 			Client:      a.deps.Client,
-			Registry:    a.deps.Registry.Without("sub_agent", "task_output", "write_file", "edit_file", "mkdir", "move", "delete"),
+			Registry:    registry,
 			Logger:      a.deps.Logger,
 			MaxTokens:   a.deps.MaxTokens,
 			Temperature: a.deps.Temperature,
 		},
-		systemPrompt: SubAgentSystemPrompt,
+		systemPrompt: prompt,
 	}
-	state := session.NewState("read", parent.Model, parent.Workspace)
+	state := session.NewState("read", model, parent.Workspace)
 	state.Append("user", task)
 	var reportErr error
 	onTool := func(call ToolCall) {}

@@ -16,9 +16,12 @@ type InitCommand struct{}
 func (c *InitCommand) Name() string  { return "/init" }
 func (c *InitCommand) Usage() string { return "/init" }
 func (c *InitCommand) Description() string {
-	return "analyze the codebase and create/improve AGENTS.md"
+	return "分析代码库并生成/改进 AGENTS.md（需 write 模式）"
 }
 func (c *InitCommand) Aliases() []string { return nil }
+func (c *InitCommand) Match(input string) bool {
+	return matchName(input, "/init")
+}
 
 func (c *InitCommand) Handle(input string) Result {
 	return Result{

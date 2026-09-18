@@ -5,8 +5,11 @@ type ClearCommand struct{}
 
 func (c *ClearCommand) Name() string        { return "/clear" }
 func (c *ClearCommand) Usage() string       { return "/clear" }
-func (c *ClearCommand) Description() string { return "clear current session content" }
+func (c *ClearCommand) Description() string { return "清空当前会话内容" }
 func (c *ClearCommand) Aliases() []string   { return nil }
+func (c *ClearCommand) Match(input string) bool {
+	return matchName(input, "/clear")
+}
 
 func (c *ClearCommand) Handle(input string) Result {
 	return Result{

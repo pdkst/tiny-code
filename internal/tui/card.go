@@ -146,14 +146,16 @@ func (c toolCard) View() string {
 }
 
 // leftRegion builds the icon + verb + input-summary prefix of the header row.
+// 图标+动词整块按工具类别着色（保持相邻，文件名点击区宽度按整块计算）。
 func (c toolCard) leftRegion() string {
-	nameStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("15"))
+	color := toolColor(c.Name)
 	if c.Failed {
-		nameStyle = nameStyle.Foreground(lipgloss.Color("9"))
+		color = cErr
 	}
+	nameStyle := lipgloss.NewStyle().Bold(true).Foreground(color)
 	left := nameStyle.Render(fmt.Sprintf("%s %s", toolIcon(c.Name), toolVerb(c.Name)))
 	if summary := toolInputSummary(c.Name, c.Input); summary != "" {
-		left += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("7")).Render(truncateToWidth(summary, max(10, c.Width/2)))
+		left += " " + lipgloss.NewStyle().Foreground(cBody).Render(truncateToWidth(summary, max(10, c.Width/2)))
 	}
 	return left
 }
@@ -197,10 +199,10 @@ func (c toolCard) headerRow(width int) string {
 		right += " "
 	}
 	status := "✓"
-	statusStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
+	statusStyle := lipgloss.NewStyle().Foreground(cOK).Bold(true)
 	if c.Failed {
 		status = "✕"
-		statusStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+		statusStyle = lipgloss.NewStyle().Foreground(cErr).Bold(true)
 	}
 	if !c.Running {
 		right += statusStyle.Render(status)
@@ -216,9 +218,9 @@ func (c toolCard) headerRow(width int) string {
 
 // bodyLines builds the lines shown inside the expanded bordered box.
 func (c toolCard) bodyLines(inner int) []string {
-	bodyStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("7"))
+	bodyStyle := lipgloss.NewStyle().Foreground(cBody)
 	if c.Failed {
-		bodyStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+		bodyStyle = lipgloss.NewStyle().Foreground(cErr)
 	}
 	var body []string
 	if summary := toolInputSummary(c.Name, c.Input); summary != "" && toolEchoesInput(c.Name) {
@@ -252,7 +254,7 @@ func joinHeaderRow(left, right string, width int) string {
 		}
 		return left + " " + right
 	}
-	dots := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render(strings.Repeat("·", fill))
+	dots := lipgloss.NewStyle().Foreground(cFaint).Render(strings.Repeat("·", fill))
 	return left + " " + dots + " " + right
 }
 
@@ -315,12 +317,12 @@ type fileCard struct {
 func (c fileCard) View() string {
 	inner := max(20, c.Width)
 
-	added, deleted := diffStats(c.Diff)
 	pathStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("15"))
 	left := pathStyle.Render("✎ " + c.Path)
 	right := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("▾")
 	if !c.Expanded {
-		right = lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("▸ " + fmt.Sprintf("+%d −%d", added, deleted))
+		// 收起时展示彩色 ±diffstat，与工具卡的 fileToolStats 同一风格。
+		right = lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("▸ ") + fileToolStats("edit_file", c.Diff)
 	}
 	header := joinHeaderRow(left, right, inner)
 	header = lipgloss.NewStyle().MaxWidth(c.Width).Render(header)
@@ -467,9 +469,11 @@ func toolInputSummary(name, input string) string {
 			}
 			return fmt.Sprintf("%d/%d done", done, total)
 		case "sub_agent":
-			if task, ok := raw["task"].(string); ok {
-				return truncateToWidth(task, 30)
+			task, _ := raw["task"].(string)
+			if agentType, _ := raw["subagent_type"].(string); agentType != "" {
+				return truncateToWidth(agentType+" · "+task, 34)
 			}
+			return truncateToWidth(task, 30)
 		}
 		// Unknown shape: summarize the first key in sorted order so repeated
 		// renders are stable.

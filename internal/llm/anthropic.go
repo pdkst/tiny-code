@@ -18,29 +18,38 @@ type AnthropicClient struct {
 }
 
 type anthropicRequest struct {
-	Model       string                `json:"model"`
-	MaxTokens   int                   `json:"max_tokens"`
-	Temperature float64               `json:"temperature"`
-	System      string                `json:"system,omitempty"`
-	Stream      bool                  `json:"stream"`
-	Messages    []anthropicMessage    `json:"messages"`
-	Tools       []anthropicTool       `json:"tools,omitempty"`
+	Model       string             `json:"model"`
+	MaxTokens   int                `json:"max_tokens"`
+	Temperature float64            `json:"temperature"`
+	System      string             `json:"system,omitempty"`
+	Stream      bool               `json:"stream"`
+	Messages    []anthropicMessage `json:"messages"`
+	Tools       []anthropicTool    `json:"tools,omitempty"`
 }
 
 type anthropicContentBlockDelta struct {
-	Type         string `json:"type"`
-	Text         string `json:"text,omitempty"`
-	PartialJSON  string `json:"partial_json,omitempty"`
+	Type        string `json:"type"`
+	Text        string `json:"text,omitempty"`
+	PartialJSON string `json:"partial_json,omitempty"`
 }
 
 type anthropicEvent struct {
-	Type         string                  `json:"type"`
-	Index        int                     `json:"index,omitempty"`
-	ContentBlock *anthropicContentBlock  `json:"content_block,omitempty"`
+	Type         string                      `json:"type"`
+	Index        int                         `json:"index,omitempty"`
+	ContentBlock *anthropicContentBlock      `json:"content_block,omitempty"`
 	Delta        *anthropicContentBlockDelta `json:"delta,omitempty"`
 	Message      *struct {
 		StopReason string `json:"stop_reason"`
+		// message_start carries the request's input token count.
+		Usage *struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage,omitempty"`
 	} `json:"message,omitempty"`
+	// message_delta carries the final output token count at the top level.
+	Usage *struct {
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage,omitempty"`
 }
 
 func (c *AnthropicClient) Stream(ctx context.Context, req Request, handler func(Event) error) (*StreamResponse, error) {
@@ -83,6 +92,7 @@ func (c *AnthropicClient) Stream(ctx context.Context, req Request, handler func(
 	var textContent strings.Builder
 	var thinkingContent strings.Builder
 	var stopReason string
+	var usage Usage
 
 	parseErr := parseSSE(resp.Body, func(data string) error {
 		var event anthropicEvent
@@ -122,12 +132,20 @@ func (c *AnthropicClient) Stream(ctx context.Context, req Request, handler func(
 				}
 			}
 		case "message_start":
-			if event.Message != nil && event.Message.StopReason != "" {
-				stopReason = event.Message.StopReason
+			if event.Message != nil {
+				if event.Message.StopReason != "" {
+					stopReason = event.Message.StopReason
+				}
+				if event.Message.Usage != nil {
+					usage.InputTokens = event.Message.Usage.InputTokens
+				}
 			}
 		case "message_delta":
 			// Anthropic may send stop_reason in message_delta as well
 			// Parse delta for stop_reason
+			if event.Usage != nil && event.Usage.OutputTokens > 0 {
+				usage.OutputTokens = event.Usage.OutputTokens
+			}
 			var deltaEvent struct {
 				Delta struct {
 					StopReason string `json:"stop_reason"`
@@ -149,6 +167,7 @@ func (c *AnthropicClient) Stream(ctx context.Context, req Request, handler func(
 		TextContent:     textContent.String(),
 		ThinkingContent: thinkingContent.String(),
 		StopReason:      stopReason,
+		Usage:           usage,
 	}
 	for i := 0; i < len(toolUseAccum); i++ {
 		if tc, ok := toolUseAccum[i]; ok {

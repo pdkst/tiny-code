@@ -16,13 +16,14 @@ type SubAgentResult struct {
 // SubAgentTask is a point-in-time snapshot of a background sub-agent run,
 // safe to copy around for display and polling.
 type SubAgentTask struct {
-	ID      string
-	Task    string
-	Status  string // running | completed | failed
-	Summary string
-	Err     string
-	Started time.Time
-	Elapsed time.Duration // live for running tasks, frozen at snapshot otherwise
+	ID        string
+	Task      string
+	AgentType string // subagent_type the run was dispatched with ("" = default)
+	Status    string // running | completed | failed
+	Summary   string
+	Err       string
+	Started   time.Time
+	Elapsed   time.Duration // live for running tasks, frozen at snapshot otherwise
 }
 
 // taskHandle is the live registry entry for one background run. Fields are
@@ -34,9 +35,9 @@ type taskHandle struct {
 	done     chan struct{}
 }
 
-func newTaskHandle(id, task string) *taskHandle {
+func newTaskHandle(id, task, agentType string) *taskHandle {
 	return &taskHandle{
-		snapshot: SubAgentTask{ID: id, Task: task, Status: "running", Started: time.Now()},
+		snapshot: SubAgentTask{ID: id, Task: task, AgentType: agentType, Status: "running", Started: time.Now()},
 		done:     make(chan struct{}),
 	}
 }
@@ -94,16 +95,18 @@ const maxTrackedTasks = 50
 type SubAgentTool struct {
 	files *FileTool
 	// Delegate runs the task in an isolated agent loop and returns the
-	// sub-agent's final report. The agent package wires it per run when an LLM
-	// client is available; when nil, Run falls back to the lightweight
-	// in-process helpers below so manual @subagent still works without a model.
-	Delegate func(ctx context.Context, task string) (string, error)
+	// sub-agent's final report. agentType selects a definition from the agent
+	// pool ("" = the built-in default sub-agent). The agent package wires it
+	// per run when an LLM client is available; when nil, Run falls back to the
+	// lightweight in-process helpers below so manual @subagent still works
+	// without a model.
+	Delegate func(ctx context.Context, task, agentType string) (string, error)
 	// StartBackground, wired by the agent alongside Delegate, dispatches a
 	// delegated run without blocking: it registers a task, launches the run in
 	// a goroutine and returns the task id immediately. The model collects the
 	// report later via task_output. nil = background dispatch unavailable
 	// (sub_agent then always runs synchronously).
-	StartBackground func(ctx context.Context, task string) (string, error)
+	StartBackground func(ctx context.Context, task, agentType string) (string, error)
 
 	mu        sync.Mutex
 	tasks     map[string]*taskHandle
@@ -116,8 +119,8 @@ func NewSubAgentTool(files *FileTool) *SubAgentTool {
 
 // StartTask registers a background task under a caller-chosen id (the same id
 // the TUI uses to link the tool line to its replay pane).
-func (t *SubAgentTool) StartTask(id, task string) *taskHandle {
-	handle := newTaskHandle(id, task)
+func (t *SubAgentTool) StartTask(id, task, agentType string) *taskHandle {
+	handle := newTaskHandle(id, task, agentType)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.tasks == nil {
@@ -177,8 +180,14 @@ func (t *SubAgentTool) RunningTasks() []string {
 }
 
 func (t *SubAgentTool) Run(ctx context.Context, task string) (*SubAgentResult, error) {
+	return t.RunType(ctx, task, "")
+}
+
+// RunType is Run with an explicit subagent_type selecting the agent
+// definition to run the task with.
+func (t *SubAgentTool) RunType(ctx context.Context, task, agentType string) (*SubAgentResult, error) {
 	if t.Delegate != nil {
-		summary, err := t.Delegate(ctx, task)
+		summary, err := t.Delegate(ctx, task, agentType)
 		if err != nil {
 			return nil, err
 		}

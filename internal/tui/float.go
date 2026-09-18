@@ -99,7 +99,11 @@ func (m Model) renderFloatPane() (string, int) {
 		if !pane.running {
 			state = "已完成"
 		}
-		return m.floatPaneBlock("◈ 子任务: "+pane.task, state, pane.vp)
+		title := "◈ 子任务"
+		if pane.agentType != "" {
+			title += " · " + pane.agentType
+		}
+		return m.floatPaneBlock(title+": "+pane.task, state, pane.vp)
 	}
 	return "", 0
 }

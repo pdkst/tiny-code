@@ -1,5 +1,7 @@
 package slash
 
+import "strings"
+
 // Action represents a UI action the TUI should perform after a slash command.
 type Action int
 
@@ -20,6 +22,15 @@ const (
 	// ActionEditMemory makes the TUI open Result.Data in $EDITOR
 	// (/memory open); line mode ignores it.
 	ActionEditMemory
+	// ActionShowTodos opens the session task list (/todos): the TUI shows the
+	// overlay, line mode prints the formatted list.
+	ActionShowTodos
+	// ActionExportSession writes the current session transcript to
+	// Result.Data (a file path) as Markdown (/export).
+	ActionExportSession
+	// ActionCopyLastReply copies the latest assistant reply to the system
+	// clipboard (/copy).
+	ActionCopyLastReply
 )
 
 // EffectContext provides methods for commands to interact with TUI.
@@ -102,7 +113,16 @@ type Command interface {
 	Usage() string
 	Description() string
 	Aliases() []string // additional names that map to this command
+	// Match reports whether this command handles the given trimmed input.
+	// Commands taking arguments accept their name with or without a trailing
+	// argument, so the registry needs no hardcoded prefix table.
+	Match(input string) bool
 	Handle(input string) Result
 	Complete(input string) []Suggestion
 	ApplySuggestion(input string, suggestion Suggestion) string
+}
+
+// matchName is the standard Match implementation: exact name or name + args.
+func matchName(input, name string) bool {
+	return input == name || strings.HasPrefix(input, name+" ")
 }

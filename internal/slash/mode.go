@@ -8,10 +8,10 @@ import (
 )
 
 var modeSuggestions = []Suggestion{
-	{Value: "bypass", Display: "/mode bypass", Description: "switch to bypass mode"},
-	{Value: "plan", Display: "/mode plan", Description: "switch to plan mode"},
-	{Value: "read", Display: "/mode read", Description: "switch to read mode"},
-	{Value: "write", Display: "/mode write", Description: "switch to write mode"},
+	{Value: "bypass", Display: "/mode bypass", Description: "切换到 bypass 模式（跳过确认）"},
+	{Value: "plan", Display: "/mode plan", Description: "切换到 plan 模式（只读规划）"},
+	{Value: "read", Display: "/mode read", Description: "切换到 read 模式（默认只读）"},
+	{Value: "write", Display: "/mode write", Description: "切换到 write 模式（允许写入）"},
 }
 
 // ModeCommand handles /mode selection and switching.
@@ -19,8 +19,11 @@ type ModeCommand struct{}
 
 func (c *ModeCommand) Name() string        { return "/mode" }
 func (c *ModeCommand) Usage() string       { return "/mode <read|write|plan|bypass>" }
-func (c *ModeCommand) Description() string { return "show or switch permission mode" }
+func (c *ModeCommand) Description() string { return "查看或切换权限模式" }
 func (c *ModeCommand) Aliases() []string   { return nil }
+func (c *ModeCommand) Match(input string) bool {
+	return matchName(input, "/mode")
+}
 
 func (c *ModeCommand) Handle(input string) Result {
 	trimmed := strings.TrimSpace(input)
@@ -48,7 +51,7 @@ func (c *ModeCommand) Complete(input string) []Suggestion {
 	trimmed := strings.TrimSpace(input)
 	if trimmed == "/mode" {
 		return []Suggestion{
-			{Value: "/mode", Display: "/mode <read|write|plan|bypass>", Description: "show or switch permission mode"},
+			{Value: "/mode", Display: "/mode <read|write|plan|bypass>", Description: "查看或切换权限模式"},
 		}
 	}
 	if !strings.HasPrefix(trimmed, "/mode ") {

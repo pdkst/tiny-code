@@ -79,6 +79,25 @@ func (r *Registry) Without(names ...string) *Registry {
 	return clone
 }
 
+// With returns a copy containing only the named tools; unknown names are
+// ignored. Sub-agents with a per-definition tool whitelist use it, always
+// chained with Without to re-drop recursion/write tools.
+func (r *Registry) With(names ...string) *Registry {
+	include := make(map[string]bool, len(names))
+	for _, n := range names {
+		include[n] = true
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	clone := &Registry{tools: make(map[string]Tool, len(names))}
+	for name, t := range r.tools {
+		if include[name] {
+			clone.tools[name] = t
+		}
+	}
+	return clone
+}
+
 func (r *Registry) All() []Tool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

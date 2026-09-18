@@ -27,7 +27,7 @@ type Line struct {
 // Session represents a single conversation session.
 type Session struct {
 	ID        string    `json:"id"`
-	Name      string    `json:"name"`      // optional user-defined name
+	Name      string    `json:"name"` // optional user-defined name
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	Mode      string    `json:"mode"`
@@ -420,14 +420,29 @@ type State struct {
 	Workspace   string
 	UpdatedAt   time.Time
 	Interrupted bool
+	// UsageIn/UsageOut 累计本会话的 token 消耗，来自 provider 流式响应的
+	// usage 上报（provider 不上报时保持 0，/cost /context 展示）。
+	UsageIn  int
+	UsageOut int
+	Requests int
+}
+
+// AddUsage 累加一次 LLM 请求的 token 用量。
+func (s *State) AddUsage(in, out int) {
+	if in <= 0 && out <= 0 {
+		return
+	}
+	s.UsageIn += in
+	s.UsageOut += out
+	s.Requests++
 }
 
 type Message struct {
 	Role       string
-	Content    string              // text content
-	Thinking   string              // thinking content
-	ToolCalls  []ToolCallRecord    // assistant message with tool calls
-	ToolResult *ToolResultRecord   // tool_result message
+	Content    string            // text content
+	Thinking   string            // thinking content
+	ToolCalls  []ToolCallRecord  // assistant message with tool calls
+	ToolResult *ToolResultRecord // tool_result message
 	CreatedAt  time.Time
 }
 
@@ -444,6 +459,43 @@ type ToolResultRecord struct {
 	Name      string
 	Content   string
 	IsError   bool
+}
+
+// ExportMarkdown renders session history as a portable Markdown transcript:
+// user/assistant turns as headings with body text, tool calls as fenced
+// result blocks, and system/slash notes as quoted lines.
+func ExportMarkdown(lines []Line) string {
+	var b strings.Builder
+	b.WriteString("# tiny-code 会话导出\n\n")
+	for _, line := range lines {
+		switch line.Type {
+		case "user":
+			b.WriteString("## ❯ 用户\n\n" + strings.TrimSpace(line.Content) + "\n\n")
+		case "assistant":
+			if line.Thinking != "" {
+				b.WriteString("<details><summary>思考</summary>\n\n" + strings.TrimSpace(line.Thinking) + "\n\n</details>\n\n")
+			}
+			b.WriteString("## ✦ 助手\n\n" + strings.TrimSpace(line.Content) + "\n\n")
+		case "tool":
+			b.WriteString("**工具 " + line.ToolName + "**")
+			if line.Duration != "" {
+				b.WriteString("（" + line.Duration + "）")
+			}
+			b.WriteString("\n\n```\n" + strings.TrimSpace(line.ToolOutput) + "\n```\n\n")
+		case "system", "slash", "error":
+			content := strings.TrimSpace(line.Content)
+			if content != "" {
+				b.WriteString("> " + line.Type + ": " + content + "\n\n")
+			}
+		case "compact":
+			b.WriteString("> 会话已压缩为摘要：\n\n" + strings.TrimSpace(line.Content) + "\n\n")
+		case "clear":
+			b.WriteString("---\n\n*（会话已清空）*\n\n")
+		case "changes":
+			b.WriteString("> 工作区变更汇总见会话记录\n\n")
+		}
+	}
+	return b.String()
 }
 
 func NewState(mode, model, workspace string) *State {
@@ -472,9 +524,9 @@ func (s *State) AppendToolCallsWithThinking(content, thinking string, toolCalls 
 
 func (s *State) AppendToolResult(toolUseID, name, content string, isError bool) {
 	s.Messages = append(s.Messages, Message{
-		Role:      "user",
+		Role:       "user",
 		ToolResult: &ToolResultRecord{ToolUseID: toolUseID, Name: name, Content: content, IsError: isError},
-		CreatedAt: time.Now(),
+		CreatedAt:  time.Now(),
 	})
 	s.UpdatedAt = time.Now()
 }

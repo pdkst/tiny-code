@@ -103,7 +103,7 @@ type changesCard struct {
 func (c changesCard) View() string {
 	width := max(20, c.Width)
 	header := joinHeaderRow(
-		lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("15")).Render("⬒ 工作区变更"),
+		lipgloss.NewStyle().Bold(true).Foreground(cAccent).Render("⬒ 工作区变更"),
 		lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render(fmt.Sprintf("%d 个文件", len(c.Entries))),
 		width,
 	)
@@ -130,13 +130,13 @@ func changeBadge(action string) string {
 	letter, color := "•", lipgloss.Color("8")
 	switch action {
 	case changeCreated:
-		letter, color = "A", lipgloss.Color("10")
+		letter, color = "A", cOK
 	case changeUpdated:
-		letter, color = "M", lipgloss.Color("11")
+		letter, color = "M", lipgloss.Color("215")
 	case changeDeleted:
-		letter, color = "D", lipgloss.Color("9")
+		letter, color = "D", cErr
 	case changeMoved:
-		letter, color = "R", lipgloss.Color("6")
+		letter, color = "R", lipgloss.Color("80")
 	}
-	return lipgloss.NewStyle().Foreground(color).Render(letter)
+	return lipgloss.NewStyle().Bold(true).Foreground(color).Render(letter)
 }

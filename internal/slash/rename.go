@@ -9,9 +9,12 @@ import (
 type RenameCommand struct{}
 
 func (c *RenameCommand) Name() string        { return "/rename" }
-func (c *RenameCommand) Usage() string       { return "/rename <name>" }
-func (c *RenameCommand) Description() string { return "rename current session" }
+func (c *RenameCommand) Usage() string       { return "/rename <名称>" }
+func (c *RenameCommand) Description() string { return "重命名当前会话" }
 func (c *RenameCommand) Aliases() []string   { return nil }
+func (c *RenameCommand) Match(input string) bool {
+	return matchName(input, "/rename")
+}
 
 func (c *RenameCommand) Handle(input string) Result {
 	trimmed := strings.TrimSpace(input)
@@ -28,7 +31,7 @@ func (c *RenameCommand) Handle(input string) Result {
 			},
 		}
 	}
-	return Result{Handled: true, Output: "usage: /rename <name>"}
+	return Result{Handled: true, Output: "usage: /rename <名称>"}
 }
 
 func (c *RenameCommand) Complete(input string) []Suggestion {

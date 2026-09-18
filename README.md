@@ -1,20 +1,20 @@
 # tiny-code
 
-一个使用 Go 编写的本地 TUI 代码助手原型，当前实现了最小可运行骨架：
+一个使用 Go 编写的本地 TUI 代码助手，基于 Bubble Tea 框架：
 
-- Bubble Tea TUI 入口
-- JSON 配置加载
-- Anthropic / OpenAI HTTP provider 封装
+- Bubble Tea TUI 入口（非 TTY 自动回退 line mode）
+- Anthropic / OpenAI HTTP provider 封装（含 token 用量解析）
 - 会话持久化到 `.tinycode/`
-- 权限模式：`read` / `write` / `plan` / `bypass`，默认 `read`
-- 空输入框按 `Shift+Tab` 切换模式（`read` → `write` → `plan` → `bypass`）
-- 文件工具、shell 工具、subAgent 工具
-- AGENTS.md 工作区指令：项目级 + 用户全局自动注入系统提示，`/init` 生成、`/memory` 查看
-- `/compact` 会话压缩：上下文过长时把历史对话总结为一条摘要消息
-- Skill：自动发现 `SKILL.md` 技能（项目级 + 用户级），模型按需加载
-- MCP：连接 Model Context Protocol 服务器（stdio / streamable HTTP），发现并调用其工具、资源、提示模板
-- `Esc` 中断当前流式输出或工具执行
-- 非 TTY 环境自动回退到 line mode
+- 权限模式：`read` / `write` / `plan` / `bypass`，`Shift+Tab` 切换
+- 工具集：文件读写编辑、grep/glob 搜索、shell、web_fetch、todo_write
+- **sub_agent 子任务**：默认后台异步派发，可并发；`subagent_type` 在 agent 类型池中选人执行（Claude Code 风格）
+- Agent 人设：`/agent` 切换主对话人设，同一池子兼任 subagent 类型
+- AGENTS.md 工作区指令（项目级 + 用户全局），`/init` 生成、`/memory` 查看
+- `/compact` 会话压缩；`/context` `/cost` 用量查看
+- Skill：`SKILL.md` 自动发现；MCP：stdio / streamable HTTP
+- 自定义命令：`.tinycode/commands/*.md` 提示词模板（`$ARGUMENTS`）
+- `@文件` 引用补全并自动注入内容；`!` 直接执行 shell
+- 消息队列（忙碌时输入自动排队）、输入历史（空输入 ↑/↓）、`Ctrl+T` 任务清单
 
 ## 配置
 
@@ -52,12 +52,6 @@ TTY 环境启动：
 go run ./cmd/tiny-code --config configs/config.json
 ```
 
-可选参数：
-
-```bash
-go run ./cmd/tiny-code --config configs/config.json --workdir . --mode read-only
-```
-
 如果当前环境没有可用 TTY，会自动进入 line mode，适合管道或脚本验证：
 
 ```bash
@@ -66,20 +60,89 @@ printf '/mode write\n@write .tinycode/demo.txt|hello\ny\n/exit\n' | go run ./cmd
 
 ## Slash Commands
 
-- `/help`
-- `/clear`
-- `/exit`
-- `/model`
-- `/mode`
-- `/mode <read|write|plan|bypass>`
-- `/tools`
-- `/history`
-- `/agent [name]`
-- `/skill [name]`
-- `/mcp [server|reconnect <server>|refresh]`
-- `/init` — 分析代码库并生成/改进 `AGENTS.md`
-- `/compact` — 压缩会话上下文为摘要
-- `/memory [open]` — 查看已加载的 AGENTS.md；`open` 用 `$EDITOR` 打开项目级文件
+运行中输入 `/help` 查看分组帮助。概览：
+
+| 命令 | 说明 |
+|---|---|
+| `/new`（`/reset`） | 新建会话 |
+| `/session`（`/history` `/resume` `/sessions`） | 查看并切换历史会话 |
+| `/rename <名称>` | 重命名当前会话 |
+| `/clear` | 清空当前会话内容 |
+| `/compact` | 压缩会话上下文为摘要 |
+| `/export [文件]` | 导出会话为 Markdown |
+| `/copy` | 复制最后一条助手回复到系统剪贴板 |
+| `/model` | 选择模型 |
+| `/provider` | 配置 Provider（密钥与地址） |
+| `/agent [名称]` | 切换主对话人设（列表同时是 sub_agent 类型池） |
+| `/mode <read\|write\|plan\|bypass>` | 查看或切换权限模式 |
+| `/status` | 运行状态总览 |
+| `/context` | 上下文用量（消息数与 token 累计） |
+| `/cost`（`/usage`） | 本会话 token 用量统计 |
+| `/tools` | 查看可用工具清单 |
+| `/todos` | 查看会话任务清单（`Ctrl+T` 同） |
+| `/help`（`/h`） | 命令与快捷键帮助 |
+| `/skill [名称]` | 查看技能列表或单个技能详情 |
+| `/mcp [server\|reconnect <server>\|refresh]` | MCP 服务器管理 |
+| `/init` | 分析代码库并生成/改进 AGENTS.md（需 write 模式） |
+| `/memory [open]` | 查看/编辑 AGENTS.md 工作区指令 |
+| `/mouse` | 切换鼠标捕获（关闭后恢复原生选中复制） |
+| `/exit`（`/q` `/quit`） | 退出 |
+
+### 自定义命令
+
+在 `<项目>/.tinycode/commands/*.md` 或 `~/.tinycode/commands/*.md`（项目同名覆盖）放置提示词模板：
+
+```markdown
+---
+description: 审查指定文件的正确性
+---
+请审查 $ARGUMENTS 的正确性与安全问题，按严重程度输出。
+```
+
+启动后即可用 `/审查 <参数>` 提交渲染后的提示词；`$ARGUMENTS` 替换为命令后输入的内容（无参数时保留占位符）。
+
+## 快捷键
+
+| 键 | 功能 |
+|---|---|
+| `Shift+Tab` | 切换权限模式（输入框边框随之变色） |
+| `Esc` | 中断当前回合 / 关闭浮层与弹窗 |
+| `Esc` `Esc` | 双击清空输入框 |
+| `↑`/`↓`（空输入） | 翻输入历史；有内容时滚动会话 |
+| `PgUp`/`PgDn` | 翻页滚动 |
+| `Tab` | 接受补全（命令、@文件、模式值） |
+| `Ctrl+T` | 打开/关闭任务清单浮层 |
+| `Ctrl+L` | 强制重绘 |
+| `Ctrl+C` | 退出 |
+
+忙碌时输入并回车会进入消息队列，当前回合结束后逐条自动发送。
+
+## Agent 与 sub_agent
+
+Agent 人设与 subagent 类型共用一个定义池，三个来源合并（同名后者覆盖前者）：
+
+1. `~/.tinycode/agents.json`（JSON 数组，存量格式）
+2. `~/.tinycode/agents/*.md`（用户级）
+3. `<项目>/.tinycode/agents/*.md`（项目级）
+
+Markdown 定义格式：
+
+```markdown
+---
+description: 快速定位代码、收集上下文
+tools: read_file, grep, glob, list_files, run_shell
+model: claude-haiku-4-5
+---
+You are a code-exploration specialist...
+```
+
+- frontmatter 只有 `description`/`tools`/`model`（可选）生效，`name` 取自文件名
+- `tools` 是 sub-agent 工具白名单（始终强制剔除 sub_agent/task_output 与写工具，防递归防越权）；留空为默认只读集
+- `model` 为该类型指定运行模型，留空继承主对话
+- 主对话用 `/agent <名称>` 切换（写入 config.json 持久化）；`sub_agent` 工具用 `subagent_type` 参数选择类型，未指定时用内置 default（只读调研）
+- 可用类型清单会注入系统提示，改动即时生效（每轮重读）
+
+`sub_agent` 默认后台异步派发：立即返回任务 id，主流程继续、可并发派发；报告经 `task_output` 收取（缺省等待唯一运行中任务）。派发瞬间主对话出现「⟳ 运行中」卡片，点击在右侧悬浮窗实时观看流程；回合结束后台任务继续流式更新，完成时追加提示行。
 
 ## AGENTS.md
 
@@ -89,13 +152,12 @@ tiny-code 支持 AGENTS.md 工作区指令文件，两处可选位置都会加�
 - `~/.tinycode/AGENTS.md` — 用户全局指令
 
 - 每轮对话前重新读取，修改后无需重启即生效
-- `/init` 让模型分析代码库（构建/测试命令、目录结构、约定）后写入项目级 AGENTS.md；文件已存在时会改进它。需要 `write` 模式
-- `/memory` 查看两个文件的路径与内容，`/memory open` 在 `$EDITOR`（或 `VISUAL`）中编辑项目级文件
+- `/init` 让模型分析代码库后写入项目级 AGENTS.md；文件已存在时会改进它。需要 `write` 模式
+- `/memory` 查看两个文件的路径与内容，`/memory open` 在 `$EDITOR` 中编辑项目级文件
 
 ## Skills
 
-在项目 `.tinycode/skills/<name>/SKILL.md` 或用户 `~/.tinycode/skills/<name>/SKILL.md`
-放置技能定义（项目级同名覆盖用户级），格式：
+在项目 `.tinycode/skills/<name>/SKILL.md` 或用户 `~/.tinycode/skills/<name>/SKILL.md` 放置技能定义（项目级同名覆盖用户级）：
 
 ```markdown
 ---
@@ -105,14 +167,13 @@ description: Export documents to PDF with correct page setup
 Instructions the model follows when this skill matches the task...
 ```
 
-- 启动时自动发现；可用技能列表会注入系统提示，模型通过 `skill` 工具按需加载全文
+- 启动时自动发现；技能列表注入系统提示，模型通过 `skill` 工具按需加载全文
 - `/skill` 列出全部技能，`/skill <name>` 查看单个技能详情
 - 会话中途新增技能无需重启，下一次发现即生效
 
 ## MCP
 
-MCP 服务器配置放在 `~/.tinycode/mcp.json`（用户级）和 `.tinycode/mcp.json`
-（项目级，同名覆盖），支持 `{"mcpServers": {...}}` 包裹格式或裸对象格式：
+MCP 服务器配置放在 `~/.tinycode/mcp.json`（用户级）和 `.tinycode/mcp.json`（项目级，同名覆盖），支持 `{"mcpServers": {...}}` 包裹格式或裸对象格式：
 
 ```json
 {
@@ -132,27 +193,20 @@ MCP 服务器配置放在 `~/.tinycode/mcp.json`（用户级）和 `.tinycode/mc
 }
 ```
 
-- `command` 走 stdio 传输（子进程，换行分隔 JSON-RPC）；`url` 走 streamable HTTP 传输（支持 SSE 响应与 `Mcp-Session-Id` 会话）
-- 连接失败的服务器不影响启动，状态可在 `/mcp` 查看，`/mcp reconnect <name>` 重连
-- 服务器的工具注册为 `mcp__<server>__<tool>`（保留嵌套 JSON 参数），资源与提示模板分别通过 `mcp_read_resource`、`mcp_get_prompt` 工具访问
+- `command` 走 stdio 传输；`url` 走 streamable HTTP 传输（支持 SSE 与 `Mcp-Session-Id`）
+- 连接失败的服务器不影响启动，状态在 `/mcp` 查看，`/mcp reconnect <name>` 重连
+- 服务器工具注册为 `mcp__<server>__<tool>`；资源与提示模板经 `mcp_read_resource`、`mcp_get_prompt` 访问
 - 服务器侧工具列表变化后，`/mcp refresh` 重新发现并同步注册表
 
 ## 工具输入约定
 
-当前原型支持通过输入前缀直接触发工具：
+输入前缀直接触发：
 
-- `@list`
-- `@read path/to/file`
-- `@search keyword`
-- `@write path|content`
-- `@edit path|old|new`
-- `!command` (如 `!git status`)
-- `@subagent task`
+- `@list` / `@read path` / `@search keyword` — 手动只读工具
+- `@write path|content` / `@edit path|old|new` — 生成 diff 预览，`y/n` 确认落盘
+- `@subagent task` — 手动派发子任务
+- `@文件路径` — **文件引用**：输入时自动补全（Tab/↑↓ 选择），发送后文件内容自动注入消息上下文（最多 8 个，每个截断至 400 行/16KB）
+- `!command` — 直接执行 shell（如 `!git status`）
 
-说明：
-
-- `@write` / `@edit` 会先生成 diff 预览，再通过 `y/n` 确认是否落盘
-- `!` 前缀用于执行 shell 命令（如 `!ls`、`!git status`）
-- shell 命令会按模式和 allowlist / denylist 校验
-- 按 `Esc` 可中断当前流式请求或执行中的工具任务
-- `/mode` 不仅会更新会话状态，也会同步更新本地工具的权限模式
+- `/mode` 同步更新本地工具的权限模式
+- `Esc` 中断当前流式请求或执行中的工具任务

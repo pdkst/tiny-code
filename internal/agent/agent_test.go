@@ -21,11 +21,14 @@ import (
 // scriptedClient replays pre-built responses in order and records requests.
 // When subResponses is non-empty, requests carrying the sub-agent persona are
 // served from that queue — needed by background-dispatch tests where the
-// sub-agent loop streams concurrently with the parent loop.
+// sub-agent loop streams concurrently with the parent loop. subPrompt
+// overrides which system prompt marks a request as a sub-agent (typed agents
+// run with their own definition prompt).
 type scriptedClient struct {
 	mu           sync.Mutex
 	responses    []*llm.StreamResponse
 	subResponses []*llm.StreamResponse
+	subPrompt    string
 	calls        []llm.Request
 	parentN      int
 	subN         int
@@ -34,7 +37,11 @@ type scriptedClient struct {
 func (c *scriptedClient) Stream(ctx context.Context, req llm.Request, handler func(llm.Event) error) (*llm.StreamResponse, error) {
 	c.mu.Lock()
 	c.calls = append(c.calls, req)
-	sub := req.SystemPrompt == SubAgentSystemPrompt && len(c.subResponses) > 0
+	subPrompt := c.subPrompt
+	if subPrompt == "" {
+		subPrompt = SubAgentSystemPrompt
+	}
+	sub := req.SystemPrompt == subPrompt && len(c.subResponses) > 0
 	n := &c.parentN
 	queue := c.responses
 	if sub {
@@ -306,5 +313,119 @@ func TestSkillToolDefAppearsWhenSkillsExist(t *testing.T) {
 	}
 	if got := toolResultContent(state, "call-s"); !strings.Contains(got, "alpha instructions") {
 		t.Errorf("skill tool result = %q", got)
+	}
+}
+
+func TestResolveSubAgentDef(t *testing.T) {
+	ag, _, _ := newTestAgent(t, nil, nil)
+	ag.deps.AgentDefs = func() []config.AgentDef {
+		return []config.AgentDef{
+			{Name: "explore", Prompt: "explore prompt", Tools: []string{"read_file", "grep", "write_file", "sub_agent"}},
+			{Name: "reader", Prompt: "reader prompt", Model: "typed-model"},
+		}
+	}
+	def, ok := ag.resolveSubAgentDef("explore")
+	if !ok || def.Prompt != "explore prompt" {
+		t.Fatalf("expected the explore definition, got ok=%v def=%+v", ok, def)
+	}
+	// Unknown / empty types fall back to the built-in default sub-agent.
+	if _, ok := ag.resolveSubAgentDef("nope"); ok {
+		t.Fatal("unknown type must not resolve")
+	}
+	if _, ok := ag.resolveSubAgentDef(""); ok {
+		t.Fatal("empty type must not resolve")
+	}
+}
+
+func TestSubAgentToolWhitelistDropsForbiddenTools(t *testing.T) {
+	ag, _, _ := newTestAgent(t, nil, nil)
+	whitelisted := ag.deps.Registry.
+		With("read_file", "grep", "write_file", "sub_agent", "task_output").
+		Without("sub_agent", "task_output", "write_file", "edit_file", "mkdir", "move", "delete").All()
+	names := make([]string, 0, len(whitelisted))
+	for _, tl := range whitelisted {
+		names = append(names, tl.Name())
+	}
+	for _, banned := range []string{"sub_agent", "task_output", "write_file"} {
+		if contains(names, banned) {
+			t.Fatalf("whitelisted toolset must still drop %s, got %v", banned, names)
+		}
+	}
+	for _, want := range []string{"read_file", "grep"} {
+		if !contains(names, want) {
+			t.Fatalf("whitelisted toolset missing %s, got %v", want, names)
+		}
+	}
+}
+
+func TestSubAgentTypeDelegationUsesDefinition(t *testing.T) {
+	ag, client, state := newTestAgent(t, []*llm.StreamResponse{
+		{ToolCalls: []llm.ToolCallEvent{{ID: "call-1", Name: "sub_agent", Input: `{"task":"scan tree","subagent_type":"reader","run_in_background":"false"}`}}},
+		{TextContent: "done"},
+	}, nil)
+	client.subPrompt = "reader prompt"
+	client.subResponses = []*llm.StreamResponse{{TextContent: "typed report"}}
+	ag.deps.AgentDefs = func() []config.AgentDef {
+		return []config.AgentDef{
+			{Name: "reader", Prompt: "reader prompt", Model: "typed-model"},
+		}
+	}
+
+	err := ag.Run(context.Background(), state, "delegate typed", nil, func(string) error { return nil })
+	if err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+	if got := toolResultContent(state, "call-1"); got != "typed report" {
+		t.Fatalf("expected typed sub-agent report, got %q", got)
+	}
+	calls := client.callsSnapshot()
+	if len(calls) < 2 {
+		t.Fatalf("expected parent + sub-agent requests, got %d", len(calls))
+	}
+	subReq := calls[1]
+	if subReq.SystemPrompt != "reader prompt" {
+		t.Fatalf("expected definition prompt, got %q", subReq.SystemPrompt)
+	}
+	if subReq.Model != "typed-model" {
+		t.Fatalf("expected definition model, got %q", subReq.Model)
+	}
+}
+
+func TestExpandMentionsQuotesFiles(t *testing.T) {
+	ag, _, _ := newTestAgent(t, nil, nil)
+	root := ag.deps.Files.Workspace()
+	if err := os.WriteFile(filepath.Join(root, "note.txt"), []byte("hello mention"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := ag.expandMentions("看看 @note.txt 再说")
+	if !strings.Contains(out, "看看 @note.txt 再说") {
+		t.Fatalf("original text should be preserved: %q", out)
+	}
+	if !strings.Contains(out, "[引用文件 note.txt]") || !strings.Contains(out, "hello mention") {
+		t.Fatalf("file content not injected: %q", out)
+	}
+
+	// Manual tool words are not treated as file mentions.
+	if got := ag.expandMentions("@read note.txt"); strings.Contains(got, "[引用文件") {
+		t.Fatalf("manual tool word must not expand: %q", got)
+	}
+
+	// Missing files get an inline note instead of a hard failure.
+	out = ag.expandMentions("看看 @missing.txt")
+	if !strings.Contains(out, "读取失败") {
+		t.Fatalf("missing file should note the failure: %q", out)
+	}
+}
+
+func TestIsManualToolInput(t *testing.T) {
+	for _, in := range []string{"!git status", "@read a.txt", "@list", "@write a|b"} {
+		if !isManualToolInput(in) {
+			t.Fatalf("%q should be a manual tool input", in)
+		}
+	}
+	for _, in := range []string{"看看 @a.txt 的内容", "hello", "@a.txt alone"} {
+		if isManualToolInput(in) {
+			t.Fatalf("%q should not be a manual tool input", in)
+		}
 	}
 }

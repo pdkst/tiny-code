@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"tiny-code/internal/agent"
@@ -122,6 +123,7 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 		if strings.HasPrefix(line, "/agent") {
 			arg := strings.TrimSpace(strings.TrimPrefix(line, "/agent"))
 			if arg == "" {
+				fmt.Fprintln(output, "agents (sub_agent 可用 subagent_type 任选以下类型):")
 				for _, def := range cfg.AgentList() {
 					marker := " "
 					if def.Name == cfg.Agent.Name {
@@ -131,7 +133,11 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 					if def.Description != "" {
 						desc = " — " + def.Description
 					}
-					fmt.Fprintf(output, "%s %s%s\n", marker, def.Name, desc)
+					source := ""
+					if def.Source != "" && def.Source != "builtin" {
+						source = " [" + def.Source + "]"
+					}
+					fmt.Fprintf(output, "%s %s%s%s\n", marker, def.Name, desc, source)
 				}
 			} else if cfg.SetAgent(arg) {
 				if err := cfg.SaveConfigToDisk(); err != nil {
@@ -186,6 +192,26 @@ func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, sto
 				continue
 			} else if result.Action == slash.ActionEditMemory {
 				fmt.Fprintf(output, "opening an editor is not supported in line mode — edit %s directly\n", result.Data)
+				continue
+			} else if result.Action == slash.ActionShowTodos {
+				if result.Data != "" {
+					fmt.Fprintln(output, result.Data)
+				}
+				continue
+			} else if result.Action == slash.ActionExportSession {
+				content := session.ExportMarkdown(manager.CurrentLines())
+				target := result.Data
+				if dir := filepath.Dir(target); dir != "" && dir != "." {
+					_ = os.MkdirAll(dir, 0o755)
+				}
+				if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+					fmt.Fprintf(output, "export failed: %v\n", err)
+				} else {
+					fmt.Fprintf(output, "已导出会话到 %s\n", target)
+				}
+				continue
+			} else if result.Action == slash.ActionCopyLastReply {
+				fmt.Fprintln(output, "copy is not supported in line mode")
 				continue
 			} else {
 				continue

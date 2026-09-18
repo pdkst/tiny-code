@@ -20,13 +20,13 @@ type ToolDef struct {
 
 // ContentBlock represents a rich content block in a message.
 type ContentBlock struct {
-	Type    string `json:"type"`              // "text", "tool_use", "tool_result"
+	Type    string `json:"type"`               // "text", "tool_use", "tool_result"
 	Text    string `json:"text,omitempty"`     // for type="text"
-	ID      string `json:"id,omitempty"`        // for type="tool_use" and "tool_result" (tool_use_id)
-	Name    string `json:"name,omitempty"`       // for type="tool_use"
-	Input   string `json:"input,omitempty"`      // for type="tool_use" — JSON string
-	Content string `json:"content,omitempty"`    // for type="tool_result"
-	IsError bool   `json:"is_error,omitempty"`   // for type="tool_result"
+	ID      string `json:"id,omitempty"`       // for type="tool_use" and "tool_result" (tool_use_id)
+	Name    string `json:"name,omitempty"`     // for type="tool_use"
+	Input   string `json:"input,omitempty"`    // for type="tool_use" — JSON string
+	Content string `json:"content,omitempty"`  // for type="tool_result"
+	IsError bool   `json:"is_error,omitempty"` // for type="tool_result"
 }
 
 // Message represents a conversation message with optional rich content blocks.
@@ -74,12 +74,21 @@ type Request struct {
 	Tools        []ToolDef
 }
 
+// Usage reports token consumption of one LLM request as parsed from the
+// provider's streaming response; zero fields mean the provider didn't report
+// usage for this request.
+type Usage struct {
+	InputTokens  int
+	OutputTokens int
+}
+
 // StreamResponse captures the full response after streaming completes.
 type StreamResponse struct {
-	TextContent    string
+	TextContent     string
 	ThinkingContent string
-	ToolCalls      []ToolCallEvent
-	StopReason     string // "end_turn", "tool_use", "stop", "tool_calls"
+	ToolCalls       []ToolCallEvent
+	StopReason      string // "end_turn", "tool_use", "stop", "tool_calls"
+	Usage           Usage
 }
 
 // ToolCallEvent represents a completed tool call from the model.

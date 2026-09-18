@@ -61,6 +61,9 @@ func (s *mdState) render(content string, width int) string {
 // convView is everything renderConversation needs to paint one conversation
 // (the main chat or a sub-agent pane) in the shared message style.
 type convView struct {
+	// header 在正文前渲染（如主会话的空态欢迎横幅），必须先于所有行计入
+	// 行号，否则点击目标整体错位；子任务面板不设置。
+	header         string
 	lines          []session.Line
 	streamText     string
 	streamThinking string
@@ -90,11 +93,12 @@ type convView struct {
 
 // subPaneBadge is the render-time snapshot of a sub-agent pane.
 type subPaneBadge struct {
-	id      string
-	task    string
-	running bool
-	failed  bool
-	elapsed time.Duration
+	id        string
+	task      string
+	agentType string
+	running   bool
+	failed    bool
+	elapsed   time.Duration
 }
 
 // maxThinkingLines caps an expanded thinking block so a very long reasoning
@@ -138,10 +142,11 @@ func parseDuration(s string) time.Duration {
 // separators between turns and blocks.
 func renderConversation(v convView) string {
 	var result []string
-	whiteDot := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).Render("●")
-	redDot := lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("●")
+	userMark := lipgloss.NewStyle().Foreground(cUser).Bold(true).Render("❯")
+	assistantMark := lipgloss.NewStyle().Foreground(cAccent).Bold(true).Render("✦")
+	redDot := lipgloss.NewStyle().Foreground(cErr).Render("●")
 	grayDot := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("●")
-	sepStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	sepStyle := lipgloss.NewStyle().Foreground(cSep)
 
 	// contentRow tracks the cumulative viewport ROW index. Toggle targets must
 	// be keyed by rows as the viewport actually displays them: bubbles'
@@ -175,9 +180,9 @@ func renderConversation(v convView) string {
 		}
 		contentRowNo += rows
 	}
-	// separator renders a dim horizontal rule used between conversation turns.
+	// separator renders a dim full-width horizontal rule between turns.
 	separator := func() {
-		width := max(10, vw/2)
+		width := max(10, vw)
 		appendContent(sepStyle.Render(strings.Repeat("─", width)))
 	}
 	// gap adds breathing room between blocks inside one turn (thinking,
@@ -187,13 +192,18 @@ func renderConversation(v convView) string {
 			appendContent("")
 		}
 	}
+	// 空态横幅（欢迎页）先于全部会话行渲染并计入行号。
+	if v.header != "" {
+		appendContent(v.header)
+		gap()
+	}
 
 	for i, line := range v.lines {
 		switch line.Type {
 		case "user":
 			separator()
 			userStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2)
-			appendContent(whiteDot + " " + userStyle.Render(line.Content))
+			appendContent(userMark + " " + userStyle.Render(line.Content))
 		case "assistant":
 			contentWidth := max(20, vw-4)
 			assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
@@ -202,17 +212,17 @@ func renderConversation(v convView) string {
 			// under its header until the user collapses it.
 			if line.Thinking != "" {
 				gap()
-				thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2)
+				thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Italic(true).PaddingLeft(2)
 				collapsed := v.collapsedThinking[i]
 				toggleAt(toggleLine{kind: "thinking", lineIndex: i},
 					grayDot+" "+thinkingStyle.Render(thinkingLabel(collapsed, parseDuration(line.Duration))))
 				if !collapsed {
-					thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("7")).PaddingLeft(4).Width(contentWidth)
+					thinkingStyleExpanded := lipgloss.NewStyle().Foreground(cBody).PaddingLeft(4).Width(contentWidth)
 					appendContent(thinkingStyleExpanded.Render(truncateOutput(line.Thinking, maxThinkingLines)))
 				}
 			}
 			rendered := v.md.render(line.Content, contentWidth)
-			appendContent(whiteDot + " " + assistantStyle.Render(rendered))
+			appendContent(assistantMark + " " + assistantStyle.Render(rendered))
 		case "tool":
 			gap()
 			fileView := isFileTool(line.ToolName) && !line.Failed
@@ -298,10 +308,14 @@ func renderConversation(v convView) string {
 			continue
 		}
 		gap()
-		input, _ := json.Marshal(map[string]string{"task": badge.task})
+		input := map[string]string{"task": badge.task}
+		if badge.agentType != "" {
+			input["subagent_type"] = badge.agentType
+		}
+		raw, _ := json.Marshal(input)
 		card := toolCard{
 			Name:    "sub_agent",
-			Input:   string(input),
+			Input:   string(raw),
 			Running: badge.running,
 			Failed:  badge.failed,
 			Elapsed: badge.elapsed,
@@ -324,12 +338,12 @@ func renderConversation(v convView) string {
 		contentWidth := max(20, vw-4)
 		if v.streamThinking != "" {
 			gap()
-			thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).PaddingLeft(2)
+			thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Italic(true).PaddingLeft(2)
 			collapsed := v.collapsedThinking[-1]
 			toggleAt(toggleLine{kind: "thinking", lineIndex: -1},
 				grayDot+" "+thinkingStyle.Render(thinkingLabel(collapsed, v.thinkElapsed)))
 			if !collapsed {
-				thinkingStyleExpanded := lipgloss.NewStyle().Foreground(lipgloss.Color("7")).PaddingLeft(4).Width(contentWidth)
+				thinkingStyleExpanded := lipgloss.NewStyle().Foreground(cBody).PaddingLeft(4).Width(contentWidth)
 				appendContent(thinkingStyleExpanded.Render(
 					truncateOutput(visibleSlice(v.streamThinking, v.thinkPos), maxThinkingLines)))
 			}
@@ -337,12 +351,13 @@ func renderConversation(v convView) string {
 		if v.streamText != "" {
 			rendered := v.md.render(visibleSlice(v.streamText, v.textPos), contentWidth)
 			assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
-			appendContent(whiteDot + " " + assistantStyle.Render(rendered))
+			appendContent(assistantMark + " " + assistantStyle.Render(rendered))
 		}
 	} else if v.busy {
 		gap()
 		dots := strings.Repeat("·", v.thinkPhase+1)
-		appendContent(grayDot + " " + styleDim.PaddingLeft(2).Render("思考中"+dots))
+		appendContent(lipgloss.NewStyle().Foreground(cAccent).Bold(true).Render("✻") + " " +
+			lipgloss.NewStyle().Foreground(lipgloss.Color("140")).Italic(true).PaddingLeft(2).Render("思考中"+dots))
 	}
 	return strings.Join(result, "\n")
 }
@@ -353,6 +368,9 @@ func renderConversation(v convView) string {
 type subAgentPane struct {
 	id   string
 	task string
+	// agentType is the subagent_type the run was dispatched with ("" =
+	// default), shown in the pane title and the running card.
+	agentType string
 
 	lines          []session.Line
 	streamText     string
@@ -462,6 +480,7 @@ func (p *subAgentPane) applyEvent(width int, ev subAgentEvent) {
 	case "start":
 		p.running = true
 		p.bg = ev.Background
+		p.agentType = ev.AgentType
 		p.started = time.Now()
 		p.lines = append(p.lines, session.Line{Type: "user", Content: ev.Task})
 	case "thinking":
@@ -496,6 +515,7 @@ type subAgentEvent struct {
 	ID         string `json:"id"`
 	Kind       string `json:"kind"` // start | thinking | text | tool | error | done
 	Task       string `json:"task,omitempty"`
+	AgentType  string `json:"agentType,omitempty"`
 	Text       string `json:"text,omitempty"`
 	ToolName   string `json:"toolName,omitempty"`
 	ToolInput  string `json:"toolInput,omitempty"`

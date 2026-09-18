@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -30,31 +31,16 @@ const (
 	inputBoxHeight  = 3
 )
 
-// overlay identifies which modal overlay is active
-type overlay int
-
-const (
-	overlayNone overlay = iota
-	overlaySession
-	overlayMode
-	overlayModel
-	overlayProvider
-	overlayAgent
-	overlayPending
-)
-
-var pendingOptions = []string{"Apply", "Cancel", "Custom input"}
-
 // Shared styles for list rendering (avoid re-creating per render cycle)
 var (
-	styleSelected = lipgloss.NewStyle().Foreground(lipgloss.Color("205")).Bold(true)
-	styleItem     = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	styleCurrent  = lipgloss.NewStyle().Foreground(lipgloss.Color("14"))
+	styleSelected = lipgloss.NewStyle().Foreground(lipgloss.Color("141")).Bold(true)
+	styleItem     = lipgloss.NewStyle().Foreground(lipgloss.Color("246"))
+	styleCurrent  = lipgloss.NewStyle().Foreground(lipgloss.Color("81"))
 	styleDim      = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	styleBold     = lipgloss.NewStyle().Bold(true)
-	styleLabel    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("14"))
+	styleLabel    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("141"))
 	styleHint     = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-	styleError    = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	styleError    = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
 	styleInfo     = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 )
 
@@ -105,6 +91,7 @@ type Model struct {
 	input       textinput.Model
 	viewport    viewport.Model
 	status      string
+	statusState string // 状态栏活动徽章："" | running | compacting | interrupted | error
 	width       int
 	height      int
 	cancel      context.CancelFunc
@@ -134,6 +121,9 @@ type Model struct {
 	slashOpen        bool
 	lastSlashInput   string // track previous input to avoid unnecessary refresh
 	slashRender      string // cached rendered string
+	completionKind   string // "slash" | "file" — which popup flavor is open
+	// fileIdx caches the workspace file walk for @mention completion.
+	fileIdx *fileIndex
 	// Tool expansion
 	expandedTools   map[int]bool
 	currentResponse string
@@ -176,6 +166,18 @@ type Model struct {
 	// mouseEnabled reports whether the TUI captures mouse events. Turning it
 	// off (/mouse) releases the terminal's native select/copy.
 	mouseEnabled bool
+	// Message queue: submissions typed while the agent is busy are sent one
+	// per finished turn instead of being dropped (Claude Code semantics).
+	queue []string
+	// Input history (in-memory, newest last). An empty input recalls entries
+	// with ↑/↓; historyDraft preserves what was typed when browsing started.
+	history      []string
+	historyIdx   int
+	historyDraft string
+	// lastEscAt backs the double-Esc "clear input" shortcut.
+	lastEscAt time.Time
+	// todos feeds the status-bar badge and the Ctrl+T task-list overlay.
+	todos *tools.TodoStore
 }
 
 type outputMsg string
@@ -184,6 +186,7 @@ type doneMsg struct{}
 type toolMsg struct{ call agent.ToolCall }
 type sessionsLoadedMsg struct{ sessions []session.Session }
 type renderTickMsg time.Time
+type copyErrMsg string
 type compactMsg struct {
 	summary string
 	from    int // message count before compaction
@@ -206,7 +209,10 @@ type toggleLine struct {
 
 func NewModel(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config) Model {
 	input := textinput.New()
-	input.Placeholder = "Ask tiny-code"
+	input.Placeholder = "输入消息，/ 唤出命令 · @ 引用文件 · ! 执行 shell"
+	input.PlaceholderStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+	input.Prompt = "❯ "
+	input.PromptStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("141"))
 	input.Focus()
 	input.CharLimit = 20000
 	input.Width = 80
@@ -243,6 +249,13 @@ func buildStatus(agent, model, workspace, mode string, mouseEnabled bool) string
 	return status
 }
 
+// refreshStatus 重建纯文本状态串并设置活动状态徽章。m.status 的 key=value
+// 纯文本格式是 slash 效果与测试的契约，不要往里拼彩色或状态后缀。
+func (m *Model) refreshStatus(state string) {
+	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
+	m.statusState = state
+}
+
 // --- slash.EffectContext implementation ---
 
 func (m *Model) Mode() string      { return m.state.Mode }
@@ -265,7 +278,7 @@ func (m *Model) NewSession(mode, model, workspace string) error {
 	}
 	m.state.Mode = m.manager.Current().Mode
 	m.clearSubPanes()
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
+	m.refreshStatus("")
 	m.updateViewport()
 	return nil
 }
@@ -308,7 +321,7 @@ func (m *Model) SwitchSession(id string) error {
 	m.state.Messages = session.LinesToMessages(m.manager.CurrentLines())
 	m.state.Mode = m.manager.Current().Mode
 	m.clearSubPanes()
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
+	m.refreshStatus("")
 	m.updateViewport()
 	return nil
 }
@@ -344,7 +357,7 @@ func (m *Model) SetAgent(name string) error {
 	if err := m.cfg.SaveConfigToDisk(); err != nil {
 		return fmt.Errorf("save agent: %w", err)
 	}
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
+	m.refreshStatus("")
 	return nil
 }
 
@@ -369,7 +382,7 @@ func (m *Model) AppendLine(line slash.LineInfo) {
 
 func (m *Model) RefreshView() { m.updateViewport() }
 func (m *Model) UpdateStatus() {
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
+	m.refreshStatus("")
 }
 
 func (m Model) Init() tea.Cmd {
@@ -392,21 +405,6 @@ func (m Model) startRenderTick() tea.Cmd {
 	})
 }
 
-// --- overlay helpers ---
-
-func (m *Model) closeOverlay() {
-	m.overlay = overlayNone
-	m.configStep = 0
-	m.input.SetValue("")
-	m.input.Placeholder = "Ask tiny-code"
-}
-
-func (m *Model) openOverlay(o overlay) {
-	m.overlay = o
-	m.closeSlashCompletion()
-	m.input.SetValue("")
-}
-
 // --- mode update helper (shared by ShiftTab, /mode <name>, overlay Enter) ---
 
 func (m *Model) updateMode(newMode string) {
@@ -416,7 +414,7 @@ func (m *Model) updateMode(newMode string) {
 		setter.SetMode(string(parsed))
 	}
 	_ = m.manager.UpdateMode(string(parsed))
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
+	m.refreshStatus("")
 }
 
 // --- line rendering ---
@@ -597,7 +595,7 @@ func (m *Model) subPaneBadges() (map[string]subPaneBadge, []string) {
 	}
 	var pending []pendingPane
 	for id, pane := range m.subPanes {
-		badge := subPaneBadge{id: id, task: pane.task, running: pane.running, failed: pane.failed}
+		badge := subPaneBadge{id: id, task: pane.task, agentType: pane.agentType, running: pane.running, failed: pane.failed}
 		if pane.running && !pane.started.IsZero() {
 			badge.elapsed = time.Since(pane.started)
 		}
@@ -713,7 +711,14 @@ func revealPos(s string, pos int) int {
 func (m *Model) renderLines() string {
 	m.toggleTargets = make(map[int]toggleLine)
 	badges, pending := m.subPaneBadges()
+	// 空会话且无流式内容时，顶部先给一条品牌横幅（占位行参与行号计数，
+	// 必须经 renderConversation 的 header 计入，否则点击目标整体错位）。
+	header := ""
+	if len(m.manager.CurrentLines()) == 0 && m.currentResponse == "" && m.thinkingContent == "" {
+		header = welcomeBanner(m.cfg.Agent.Name, m.state.Model)
+	}
 	content := renderConversation(convView{
+		header:            header,
 		lines:             m.manager.CurrentLines(),
 		streamText:        m.currentResponse,
 		streamThinking:    m.thinkingContent,
@@ -866,6 +871,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Failed:     !msg.call.Succeeded,
 		})
 		m.expandedTools[len(m.manager.CurrentLines())-1] = false
+		if msg.call.Name == "todo_write" {
+			m.refreshStatus("") // the status bar shows a live todo badge
+		}
 		if msg.call.SubAgentID != "" {
 			lineIdx := len(m.manager.CurrentLines()) - 1
 			m.subAgentByLine[lineIdx] = msg.call.SubAgentID
@@ -907,10 +915,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.interrupted {
 			// User-initiated interrupt already reported; don't stack a
 			// "context canceled" error line on top of it.
+			m.announceQueued()
 			return m, nil
 		}
 		m.appendLine(session.Line{Type: "error", Content: msg.err.Error()})
-		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled) + " error"
+		m.refreshStatus("error")
+		m.announceQueued()
 		return m, nil
 	case doneMsg:
 		m.busy = false
@@ -918,12 +928,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.finishSubPanes()
 		m.flushStreamingLine()
 		m.flushTurnChanges()
-		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
+		m.refreshStatus("")
+		// A queued submission starts the next turn right away.
+		if len(m.queue) > 0 {
+			next := m.queue[0]
+			m.queue = m.queue[1:]
+			return m.startAgent(next)
+		}
 		return m, nil
 	case compactMsg:
 		m.busy = false
 		m.cancel = nil
-		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
+		m.refreshStatus("")
 		if m.interrupted {
 			// Esc already reported the interrupt; nothing else to show.
 			m.interrupted = false
@@ -946,375 +962,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.updateViewport()
 		return m, nil
+	case copyErrMsg:
+		m.appendLine(session.Line{Type: "error", Content: "复制失败: " + string(msg)})
+		return m, nil
 	}
 
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	return m, cmd
-}
-
-// --- overlay key dispatch ---
-
-func (m Model) handleOverlayKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch m.overlay {
-	case overlaySession:
-		return m.handleSessionKeys(msg)
-	case overlayMode:
-		return m.handleModeKeys(msg)
-	case overlayModel:
-		return m.handleModelKeys(msg)
-	case overlayProvider:
-		return m.handleConfigKeys(msg)
-	case overlayAgent:
-		return m.handleAgentKeys(msg)
-	case overlayPending:
-		return m.handlePendingKeys(msg)
-	}
-	return m, nil
-}
-
-// --- normal key handling (no overlay active) ---
-
-func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.Type {
-	case tea.KeyCtrlC:
-		return m, tea.Quit
-	case tea.KeyShiftTab:
-		if !m.busy && m.input.Value() == "" {
-			m.updateMode(string(safety.NextMode(m.state.Mode)))
-			return m, nil
-		}
-	case tea.KeyEsc:
-		if m.cancel != nil {
-			m.cancel()
-			m.cancel = nil
-			m.busy = false
-			m.interrupted = true
-			// Persist whatever already streamed in so the partial answer
-			// survives (and the frozen streaming block doesn't linger).
-			m.flushStreamingLine()
-			m.state.Interrupted = true
-			m.appendLine(session.Line{Type: "system", Content: "[interrupt] cancelled"})
-			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled) + " interrupted"
-			return m, nil
-		}
-		if m.slashOpen {
-			m.closeSlashCompletion()
-			return m, nil
-		}
-		if m.floatOpen() {
-			m.closeFloatPanes()
-			return m, nil
-		}
-	case tea.KeyUp:
-		m.viewport.LineUp(1)
-		return m, nil
-	case tea.KeyDown:
-		m.viewport.LineDown(1)
-		return m, nil
-	case tea.KeyPgUp:
-		m.viewport.HalfPageUp()
-		return m, nil
-	case tea.KeyPgDown:
-		m.viewport.HalfPageDown()
-		return m, nil
-	case tea.KeyEnter:
-		return m.handleEnterKey()
-	}
-	// Pass unhandled keys to input for typing. The input keeps full readline
-	// editing (←/→ word jumps via ctrl+b/f style bindings, ctrl+a/e home/end,
-	// ctrl+k/u/w cut, ctrl+v paste, terminal-native copy via mouse selection).
-	// Only ↑/↓ and PgUp/PgDn are reserved above for history scrolling.
-	if msg.Type == tea.KeyRunes && msg.Paste {
-		msg.Runes = sanitizePastedRunes(msg.Runes)
-	}
-	// Strip SGR mouse-sequence remnants. When a mouse report (e.g. wheel
-	// "ESC[<64;156;19M") is split across reads — common over remote/relay
-	// terminals — the ESC parses as Esc and the body types into the input as
-	// garbage like "[<64;156;19M". The body can also arrive merged with the
-	// user's next keystrokes in one message ("[<64;102;20Mhello"), so the
-	// remnant is stripped as a prefix and only the remainder is typed.
-	if msg.Type == tea.KeyRunes {
-		s := string(msg.Runes)
-		if rest, matched, terminated := stripMouseRemnant(s, m.mouseJunkActive); matched {
-			m.mouseJunkActive = !terminated
-			if rest == "" {
-				return m, nil
-			}
-			msg.Runes = []rune(rest)
-		} else {
-			m.mouseJunkActive = false // not a continuation after all
-		}
-	}
-	var cmd tea.Cmd
-	m.input, cmd = m.input.Update(msg)
-	m.refreshSlashCompletion()
-	return m, cmd
-}
-
-// stripMouseRemnant removes a leading SGR mouse-report body from s. Such a
-// remnant is what's left of "ESC[<b;x;yM" when the ESC is parsed as a separate
-// Esc key: "[<b;x;y" prefix (midSequence=false) or a bare continuation
-// "b;x;y" (midSequence=true, from a previous incomplete chunk). It returns
-// the remaining text after the remnant, whether s started like one, and
-// whether the terminating M/m was seen (false means more chunks may follow).
-func stripMouseRemnant(s string, midSequence bool) (rest string, matched bool, terminated bool) {
-	body := s
-	if !midSequence {
-		if len(s) < 3 || !strings.HasPrefix(s, "[<") {
-			return s, false, false
-		}
-		body = s[2:]
-	}
-	if body == "" {
-		return s, false, false
-	}
-	for i, r := range body {
-		if r == 'M' || r == 'm' {
-			return body[i+1:], true, true
-		}
-		if r != ';' && (r < '0' || r > '9') {
-			return s, false, false
-		}
-	}
-	// Ran to the end without a terminator: incomplete remnant, swallow and
-	// wait for the next chunk.
-	return "", true, false
-}
-
-// sanitizePastedRunes flattens a bracketed paste for the single-line input:
-// newlines/carriage returns become spaces and other control bytes are dropped,
-// so a multi-line paste can never garble the input box.
-func sanitizePastedRunes(runes []rune) []rune {
-	out := make([]rune, 0, len(runes))
-	for _, r := range runes {
-		switch {
-		case r == '\n' || r == '\r' || r == '\t':
-			out = append(out, ' ')
-		case r >= 0x20:
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
-// toggleMouse flips mouse capture: on = click/wheel interaction, off = the
-// terminal's native text selection and copy work again.
-func (m *Model) toggleMouse() tea.Cmd {
-	m.mouseEnabled = !m.mouseEnabled
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
-	if m.mouseEnabled {
-		m.appendLine(session.Line{Type: "system", Content: "mouse capture on — click & wheel active (/mouse to toggle)"})
-		return func() tea.Msg { return tea.EnableMouseCellMotion() }
-	}
-	m.appendLine(session.Line{Type: "system", Content: "mouse capture off — native select/copy restored; scroll with ↑/↓ PgUp/PgDn (/mouse to toggle)"})
-	return func() tea.Msg { return tea.DisableMouse() }
-}
-
-// --- Enter key handling ---
-
-func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
-	// Enter with the slash popup open commits the highlighted suggestion
-	// first, so "/m" + Enter runs the selected /mode or /model instead of
-	// submitting the raw prefix.
-	if m.slashOpen && len(m.slashSuggestions) > 0 {
-		m.applyCurrentSlashSuggestion()
-	}
-	emptyInput := strings.TrimSpace(m.input.Value()) == ""
-	// Streaming thinking stays toggleable while the agent runs (this is when
-	// users most often want to hide the live thinking text or peek at it —
-	// it starts expanded, zcode style).
-	if m.pending == nil && emptyInput && m.busy && m.thinkingContent != "" {
-		m.collapsedThinking[-1] = !m.collapsedThinking[-1]
-		m.updateViewportStreaming()
-		return m, nil
-	}
-	// Tool/thinking expansion when input is empty
-	if !m.busy && m.pending == nil && emptyInput {
-		lines := m.manager.CurrentLines()
-		if len(lines) > 0 && m.viewport.AtBottom() {
-			// Try thinking expansion first (more specific)
-			for i := len(lines) - 1; i >= 0; i-- {
-				if lines[i].Type == "assistant" && lines[i].Thinking != "" {
-					m.collapsedThinking[i] = !m.collapsedThinking[i]
-					m.updateViewportStreaming()
-					return m, nil
-				}
-			}
-			// Then try tool expansion (file tools open the floating viewer)
-			for i := len(lines) - 1; i >= 0; i-- {
-				if lines[i].Type == "tool" {
-					if isFileTool(lines[i].ToolName) && !lines[i].Failed {
-						m.openFileView(i)
-					} else {
-						m.expandedTools[i] = !m.expandedTools[i]
-					}
-					m.updateViewportStreaming()
-					return m, nil
-				}
-			}
-		}
-	}
-
-	if m.busy {
-		return m, nil
-	}
-
-	value := strings.TrimSpace(m.input.Value())
-	if value == "" {
-		return m, nil
-	}
-
-	// Handle slash commands
-	if strings.HasPrefix(value, "/") {
-		result := slash.Handle(value, m.state.Mode)
-		if result.Handled {
-			return m.handleSlashResult(value, result)
-		}
-	}
-
-	// Regular input - run through agent
-	return m.startAgent(value)
-}
-
-// --- mouse handling ---
-
-// handleMouse routes mouse input: wheel scrolls the pane under the cursor
-// (main chat or floating pane), and clicks toggle collapsible blocks —
-// thinking, tool output, a sub_agent line which opens/closes its floating
-// replay pane, or a file tool card which opens/closes the floating file
-// viewer.
-func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if !m.mouseEnabled {
-		return m, nil
-	}
-	// Wheel events come through as press + wheel buttons.
-	if msg.Action == tea.MouseActionPress {
-		switch msg.Button {
-		case tea.MouseButtonWheelUp:
-			m.scrollAt(msg.X, -3)
-			return m, nil
-		case tea.MouseButtonWheelDown:
-			m.scrollAt(msg.X, 3)
-			return m, nil
-		}
-	}
-	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
-		return m, nil
-	}
-	if m.overlay != overlayNone {
-		return m, nil
-	}
-	// Clicks right of the main viewport belong to the floating pane. The file
-	// viewer has no inner toggles (its rows are plain content), so clicks are
-	// only meaningful in a sub-agent replay pane.
-	if m.floatOpen() && msg.X >= m.width-m.floatPaneWidth() {
-		pane := m.activePane()
-		if pane == nil {
-			return m, nil
-		}
-		vr := msg.Y - 2 // status bar + pane header
-		if vr < 0 || vr >= pane.vp.Height {
-			return m, nil
-		}
-		target, ok := pane.targets[vr+pane.vp.YOffset]
-		if !ok {
-			return m, nil
-		}
-		switch target.kind {
-		case "thinking":
-			pane.collapsedThinking[target.lineIndex] = !pane.collapsedThinking[target.lineIndex]
-		case "tool":
-			pane.expandedTools[target.lineIndex] = !pane.expandedTools[target.lineIndex]
-		case "pending":
-			pane.expandedTools[target.lineIndex] = !pane.expandedTools[target.lineIndex]
-		}
-		pane.repaint(max(20, pane.vp.Width), false)
-		return m, nil
-	}
-	cl, ok := m.contentLineAt(msg.X, msg.Y)
-	if !ok {
-		return m, nil
-	}
-	target, ok := m.toggleTargets[cl]
-	if !ok {
-		return m, nil
-	}
-	switch target.kind {
-	case "thinking":
-		m.collapsedThinking[target.lineIndex] = !m.collapsedThinking[target.lineIndex]
-	case "tool":
-		m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
-	case "pending":
-		m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
-	case "subagent":
-		id := target.paneID
-		if id == "" {
-			id = m.subAgentByLine[target.lineIndex]
-		}
-		if id != "" {
-			m.toggleSubPane(id)
-			return m, nil
-		}
-	case "fileview":
-		// Left of the split = filename zone: open the floating viewer.
-		// At or right of it: expand/collapse the output in place.
-		if msg.X-1 < target.splitX {
-			m.openFileView(target.lineIndex)
-		} else {
-			m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
-			m.updateViewportStreaming()
-		}
-		return m, nil
-	}
-	m.updateViewportStreaming()
-	return m, nil
-}
-
-// scrollAt scrolls the main viewport or the floating pane depending on which
-// half of the terminal the wheel event landed in.
-func (m *Model) scrollAt(x, lines int) {
-	if m.floatOpen() && x >= m.width-m.floatPaneWidth() {
-		if fv := m.fileView; fv != nil {
-			if lines < 0 {
-				fv.vp.LineUp(-lines)
-			} else {
-				fv.vp.LineDown(lines)
-			}
-			return
-		}
-		if pane := m.activePane(); pane != nil {
-			if lines < 0 {
-				pane.vp.LineUp(-lines)
-			} else {
-				pane.vp.LineDown(lines)
-			}
-		}
-		return
-	}
-	if lines < 0 {
-		m.viewport.LineUp(-lines)
-	} else {
-		m.viewport.LineDown(lines)
-	}
-}
-
-// contentLineAt maps a terminal click position (0-based X/Y as delivered by
-// tea.MouseMsg) to the viewport content line index. The screen layout is:
-//
-//	row 0            -> status bar
-//	rows 1..Height   -> viewport body (left border at col 0, content at col 1)
-//
-// It returns false when the click falls outside the viewport body.
-func (m Model) contentLineAt(x, y int) (int, bool) {
-	vr := y - 1
-	if vr < 0 || vr >= m.viewport.Height {
-		return 0, false
-	}
-	if x < 1 {
-		return 0, false
-	}
-	return vr + m.viewport.YOffset, true
 }
 
 // --- slash command result dispatch ---
@@ -1365,6 +1020,22 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 		m.closeSlashCompletion()
 		m.input.SetValue("")
 		return m, cmd
+	case slash.ActionShowTodos:
+		m.closeSlashCompletion()
+		m.input.SetValue("")
+		m.overlay = overlayTodo
+		return m, nil
+	case slash.ActionExportSession:
+		m.closeSlashCompletion()
+		m.input.SetValue("")
+		out := m.exportSession(result.Data)
+		m.appendLine(session.Line{Type: "slash", Content: value})
+		m.appendLine(session.Line{Type: "system", Content: out})
+		return m, nil
+	case slash.ActionCopyLastReply:
+		m.closeSlashCompletion()
+		m.input.SetValue("")
+		return m.handleCopyLastReply(value)
 	case slash.ActionSubmitPrompt:
 		// /init: show the command line, then run the generated prompt through
 		// the agent like a normal user turn.
@@ -1406,6 +1077,7 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 
 func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 	m.appendLine(session.Line{Type: "user", Content: value})
+	m.rememberInput(value)
 	// Auto-name session with first user message
 	if m.manager.Current().Name == "" {
 		truncated := value
@@ -1427,7 +1099,7 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 	m.busy = true
 	m.interrupted = false
 	m.state.Interrupted = false
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled) + " running"
+	m.refreshStatus("running")
 	runCtx, cancel := context.WithCancel(m.ctx)
 	m.cancel = cancel
 	go func(input string) {
@@ -1467,7 +1139,7 @@ func (m Model) startCompact(value string, result slash.Result) (tea.Model, tea.C
 	from := len(m.state.Messages)
 	m.busy = true
 	m.interrupted = false
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled) + " compacting"
+	m.refreshStatus("compacting")
 	runCtx, cancel := context.WithCancel(m.ctx)
 	m.cancel = cancel
 	go func() {
@@ -1477,381 +1149,12 @@ func (m Model) startCompact(value string, result slash.Result) (tea.Model, tea.C
 	return m, m.startRenderTick()
 }
 
-// --- overlay key handlers ---
-
-func (m Model) handleSessionKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.Type {
-	case tea.KeyEsc, tea.KeyCtrlC:
-		m.closeOverlay()
-		return m, nil
-	case tea.KeyUp:
-		if m.sessionIndex > 0 {
-			m.sessionIndex--
-		}
-		return m, nil
-	case tea.KeyDown:
-		maxIndex := len(m.sessionList)
-		if m.sessionIndex < maxIndex {
-			m.sessionIndex++
-		}
-		return m, nil
-	case tea.KeyEnter:
-		// index 0 = new session, index 1+ = existing session
-		if m.sessionIndex == 0 {
-			sess, err := m.manager.NewSession(m.state.Mode, m.state.Model, m.state.Workspace)
-			if err != nil {
-				m.appendLine(session.Line{Type: "error", Content: err.Error()})
-			} else {
-				m.state.Messages = nil
-				m.updateMode(sess.Mode)
-				m.updateViewport()
-			}
-		} else if len(m.sessionList) > 0 && m.sessionIndex-1 < len(m.sessionList) {
-			sess := m.sessionList[m.sessionIndex-1]
-			_, err := m.manager.SwitchSession(sess.ID)
-			if err != nil {
-				m.appendLine(session.Line{Type: "error", Content: err.Error()})
-			} else {
-				m.state.Messages = session.LinesToMessages(m.manager.CurrentLines())
-				m.updateMode(sess.Mode)
-				m.updateViewport()
-			}
-		}
-		m.closeOverlay()
-		return m, nil
-	case tea.KeyRunes:
-		if len(msg.Runes) == 1 && msg.Runes[0] == 'q' {
-			m.closeOverlay()
-			return m, nil
-		}
-	}
-	return m, nil
-}
-
-// --- pending write overlay handler ---
-
-func (m Model) handlePendingKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.Type {
-	case tea.KeyEsc:
-		// Esc = cancel pending, let user type freely (same as "Custom input")
-		m.handlePendingCancel()
-		return m, nil
-	case tea.KeyUp:
-		if m.pendingIndex > 0 {
-			m.pendingIndex--
-		}
-		return m, nil
-	case tea.KeyDown:
-		if m.pendingIndex < len(pendingOptions)-1 {
-			m.pendingIndex++
-		}
-		return m, nil
-	case tea.KeyEnter:
-		return m.handlePendingConfirm()
-	}
-	return m, nil
-}
-
-func (m Model) handlePendingConfirm() (tea.Model, tea.Cmd) {
-	selected := pendingOptions[m.pendingIndex]
-	pending := m.pending
-	m.pending = nil
-	m.pendingIndex = 0
-	m.closeOverlay()
-
-	switch selected {
-	case "Apply":
-		if err := m.applier.ApplyWrite(pending.Path, pending.Content); err != nil {
-			m.appendLine(session.Line{Type: "error", Content: err.Error()})
-			if pending.ToolUseID != "" {
-				m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("error: %s", err.Error()), true)
-			}
-		} else {
-			m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("已写入 %s", pending.Path)})
-			m.recordChange(appliedWriteChange(pending))
-			if pending.ToolUseID != "" {
-				m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("wrote %s", pending.Path), false)
-			}
-		}
-		// Continue the agent loop for LLM-generated tool calls
-		if pending.ToolUseID != "" {
-			return m.startAgentContinue()
-		}
-		return m, nil
-	case "Cancel":
-		m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("已取消写入 %s", pending.Path)})
-		if pending.ToolUseID != "" {
-			m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("cancelled write to %s", pending.Path), false)
-			return m.startAgentContinue()
-		}
-		return m, nil
-	case "Custom input":
-		// Cancel pending, close overlay, let user type freely — no continuation
-		m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("已取消写入 %s", pending.Path)})
-		if pending.ToolUseID != "" {
-			m.state.UpdateToolResult(pending.ToolUseID, fmt.Sprintf("cancelled write to %s", pending.Path), false)
-		}
-		return m, nil
-	}
-	return m, nil
-}
-
-func (m Model) handlePendingCancel() {
-	path := ""
-	if m.pending != nil {
-		path = m.pending.Path
-	}
-	m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("已取消写入 %s", path)})
-	if m.pending != nil && m.pending.ToolUseID != "" {
-		m.state.UpdateToolResult(m.pending.ToolUseID, fmt.Sprintf("cancelled write to %s", path), false)
-	}
-	m.pending = nil
-	m.pendingIndex = 0
-	m.closeOverlay()
-}
-
-func (m Model) startAgentContinue() (tea.Model, tea.Cmd) {
-	m.busy = true
-	m.resetStreaming()
-	m.tickCount = 0
-	m.interrupted = false
-	m.state.Interrupted = false
-	m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled) + " running"
-	runCtx, cancel := context.WithCancel(m.ctx)
-	m.cancel = cancel
-	go func() {
-		err := m.runner.Continue(runCtx, m.state, func(call agent.ToolCall) {
-			m.events <- toolMsg{call: call}
-		}, func(chunk string) error {
-			m.events <- outputMsg(chunk)
-			return nil
-		})
-		if err != nil {
-			m.events <- errMsg{err: err}
-			return
-		}
-		m.events <- doneMsg{}
-	}()
-	return m, m.startRenderTick()
-}
-
-func (m Model) handleModeKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.Type {
-	case tea.KeyEsc, tea.KeyCtrlC:
-		m.closeOverlay()
-		return m, nil
-	case tea.KeyUp:
-		if m.modeIndex > 0 {
-			m.modeIndex--
-		}
-		return m, nil
-	case tea.KeyDown:
-		if m.modeIndex < len(modeList)-1 {
-			m.modeIndex++
-		}
-		return m, nil
-	case tea.KeyEnter:
-		m.updateMode(modeList[m.modeIndex])
-		m.closeOverlay()
-		return m, nil
-	}
-	return m, nil
-}
-
-// modelSelectLabel renders a model row as "Display Name (id) [thinking, vision]".
-func modelSelectLabel(info config.ModelInfo) string {
-	name := info.DisplayName
-	if name == "" {
-		name = info.ID
-	}
-	label := name + " (" + info.ID + ")"
-	var caps []string
-	if info.Thinking {
-		caps = append(caps, "thinking")
-	}
-	if info.Vision {
-		caps = append(caps, "vision")
-	}
-	if len(caps) > 0 {
-		label += " [" + strings.Join(caps, ", ") + "]"
-	}
-	return label
-}
-
-func (m Model) handleModelKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	models := m.cfg.ModelList()
-	if len(models) == 0 {
-		m.closeOverlay()
-		return m, nil
-	}
-	switch msg.Type {
-	case tea.KeyEsc, tea.KeyCtrlC:
-		m.closeOverlay()
-		return m, nil
-	case tea.KeyUp:
-		if m.modelIndex > 0 {
-			m.modelIndex--
-		}
-		return m, nil
-	case tea.KeyDown:
-		if m.modelIndex < len(models)-1 {
-			m.modelIndex++
-		}
-		return m, nil
-	case tea.KeyEnter:
-		selected := models[m.modelIndex]
-		m.cfg.Model.Name = selected.ID
-		m.state.Model = selected.ID
-		m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
-		if err := m.cfg.SaveConfigToDisk(); err != nil {
-			m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save config: %v", err)})
-		}
-		m.closeOverlay()
-		return m, nil
-	}
-	return m, nil
-}
-
-// agentSelectLabel renders an agent row as "name — description".
-func agentSelectLabel(def config.AgentDef) string {
-	if def.Description == "" {
-		return def.Name
-	}
-	return def.Name + " — " + def.Description
-}
-
-func (m Model) handleAgentKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	agents := m.cfg.AgentList()
-	if len(agents) == 0 {
-		m.closeOverlay()
-		return m, nil
-	}
-	switch msg.Type {
-	case tea.KeyEsc, tea.KeyCtrlC:
-		m.closeOverlay()
-		return m, nil
-	case tea.KeyUp:
-		if m.agentIndex > 0 {
-			m.agentIndex--
-		}
-		return m, nil
-	case tea.KeyDown:
-		if m.agentIndex < len(agents)-1 {
-			m.agentIndex++
-		}
-		return m, nil
-	case tea.KeyEnter:
-		selected := agents[m.agentIndex]
-		if !m.cfg.SetAgent(selected.Name) {
-			m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("unknown agent: %s", selected.Name)})
-		} else {
-			m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("switched to agent %s", selected.Name)})
-			if err := m.cfg.SaveConfigToDisk(); err != nil {
-				m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save agent: %v", err)})
-			}
-			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
-		}
-		m.closeOverlay()
-		return m, nil
-	}
-	return m, nil
-}
-
-func (m Model) handleConfigKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch m.configStep {
-	case 1: // Selecting provider from list
-		providers := m.cfg.ProviderList()
-		if len(providers) == 0 {
-			m.closeOverlay()
-			return m, nil
-		}
-		switch msg.Type {
-		case tea.KeyEsc, tea.KeyCtrlC:
-			m.closeOverlay()
-			return m, nil
-		case tea.KeyUp:
-			if m.providerIndex > 0 {
-				m.providerIndex--
-			}
-			return m, nil
-		case tea.KeyDown:
-			if m.providerIndex < len(providers)-1 {
-				m.providerIndex++
-			}
-			return m, nil
-		case tea.KeyEnter:
-			selected := providers[m.providerIndex]
-			m.configProvider = selected
-			m.configStep = 2
-			m.input.SetValue("")
-			m.input.Placeholder = "Enter base URL (optional, Enter to skip)"
-			return m, nil
-		}
-		return m, nil
-
-	case 2: // Entering base URL
-		switch msg.Type {
-		case tea.KeyEsc, tea.KeyCtrlC:
-			m.closeOverlay()
-			return m, nil
-		case tea.KeyEnter:
-			url := strings.TrimSpace(m.input.Value())
-			if url != "" {
-				m.cfg.SetProviderURL(m.configProvider, url)
-			}
-			m.configStep = 3
-			m.input.SetValue("")
-			m.input.Placeholder = "Enter API key"
-			return m, nil
-		}
-		var cmd tea.Cmd
-		m.input, cmd = m.input.Update(msg)
-		return m, cmd
-
-	case 3: // Entering API key
-		switch msg.Type {
-		case tea.KeyEsc, tea.KeyCtrlC:
-			m.closeOverlay()
-			return m, nil
-		case tea.KeyEnter:
-			key := strings.TrimSpace(m.input.Value())
-			if key != "" {
-				m.cfg.SetProviderKey(m.configProvider, key)
-			}
-			// Switch to the configured provider and update model
-			m.cfg.Provider.Type = m.configProvider
-			models := m.cfg.ModelList()
-			if len(models) > 0 {
-				m.cfg.Model.Name = models[0].ID
-				m.state.Model = models[0].ID
-			}
-			m.state.Mode = m.cfg.Mode
-			if err := m.cfg.SaveKeysToDisk(); err != nil {
-				m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save keys: %v", err)})
-			}
-			if err := m.cfg.SaveConfigToDisk(); err != nil {
-				m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save config: %v", err)})
-			}
-			if m.cfg.APIKey() != "" {
-				m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("provider %s configured", m.configProvider)})
-			}
-			m.closeOverlay()
-			m.status = buildStatus(m.cfg.Agent.Name, m.state.Model, m.state.Workspace, m.state.Mode, m.mouseEnabled)
-			return m, nil
-		}
-		var cmd tea.Cmd
-		m.input, cmd = m.input.Update(msg)
-		return m, cmd
-	}
-	return m, nil
-}
-
 // --- slash completion ---
 
 func (m Model) handleSlashKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyTab:
-		m.applyCurrentSlashSuggestion()
+		m.applyCurrentSuggestion()
 		return m, nil
 	case tea.KeyUp:
 		if m.slashIndex > 0 {
@@ -1869,55 +1172,12 @@ func (m Model) handleSlashKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) refreshSlashCompletion() {
-	if m.pending != nil || m.busy || m.overlay != overlayNone {
-		m.closeSlashCompletion()
-		return
-	}
-	currentInput := m.input.Value()
-	if currentInput == m.lastSlashInput && m.slashOpen {
-		return
-	}
-	m.lastSlashInput = currentInput
-	suggestions := slash.Complete(currentInput)
-	if len(suggestions) == 0 {
-		m.closeSlashCompletion()
-		return
-	}
-	m.slashSuggestions = suggestions
-	m.slashOpen = true
-	if m.slashIndex >= len(m.slashSuggestions) {
-		m.slashIndex = 0
-	}
-	m.slashRender = buildSlashRender(m.slashSuggestions, m.slashIndex)
-}
-
-func (m *Model) closeSlashCompletion() {
-	m.slashSuggestions = nil
-	m.slashIndex = 0
-	m.slashOpen = false
-	m.lastSlashInput = ""
-	m.slashRender = ""
-}
-
-func (m *Model) applyCurrentSlashSuggestion() {
-	if !m.slashOpen || len(m.slashSuggestions) == 0 {
-		return
-	}
-	m.input.SetValue(slash.ApplySuggestion(m.input.Value(), m.slashSuggestions[m.slashIndex]))
-	m.input.CursorEnd()
-	m.refreshSlashCompletion()
-}
+// --- completion popup helpers live in complete.go (slash + @file mentions) ---
 
 // --- View rendering ---
 
 func (m Model) View() string {
-	statusStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("15")).
-		Background(lipgloss.Color("62")).
-		Padding(0, 1).
-		Width(m.width)
-	statusBar := statusStyle.Render(m.status)
+	statusBar := m.renderStatusBar()
 
 	inputView := m.inputStyle().Render(m.input.View())
 
@@ -1971,126 +1231,68 @@ func (m Model) View() string {
 	)
 }
 
-func (m Model) renderOverlay() string {
-	switch m.overlay {
-	case overlaySession:
-		return m.renderSessionList()
-	case overlayMode:
-		return renderSelectList("Select mode (↑↓ select, Enter confirm, Esc cancel):", modeList, m.state.Mode, m.modeIndex)
-	case overlayModel:
-		models := m.cfg.ModelList()
-		labels := make([]string, len(models))
-		current := ""
-		for i, info := range models {
-			labels[i] = modelSelectLabel(info)
-			if info.ID == m.state.Model {
-				current = labels[i]
-			}
-		}
-		return renderSelectList("Select model (↑↓ select, Enter confirm, Esc cancel):", labels, current, m.modelIndex)
-	case overlayProvider:
-		return m.renderConfigStep()
-	case overlayAgent:
-		agents := m.cfg.AgentList()
-		labels := make([]string, len(agents))
-		current := ""
-		for i, def := range agents {
-			labels[i] = agentSelectLabel(def)
-			if def.Name == m.cfg.Agent.Name {
-				current = labels[i]
-			}
-		}
-		return renderSelectList("Select agent (↑↓ select, Enter confirm, Esc cancel):", labels, current, m.agentIndex)
-	case overlayPending:
-		return renderSelectList("Pending write (↑↓ select, Enter confirm, Esc cancel):", pendingOptions, "", m.pendingIndex)
-	}
-	return ""
-}
-
-func (m Model) renderConfigStep() string {
-	switch m.configStep {
-	case 1:
-		return renderSelectList("Select provider (↑↓ select, Enter confirm, Esc cancel):", m.cfg.ProviderList(), m.cfg.Provider.Type, m.providerIndex)
-	case 2:
-		return m.renderConfigPrompt("Base URL for "+m.configProvider, "Type below, Enter to submit (empty = keep default), Esc to cancel")
-	case 3:
-		return m.renderConfigPrompt("API key for "+m.configProvider, "Type below, Enter to submit, Esc to cancel")
-	}
-	return ""
-}
-
-func (m Model) renderConfigPrompt(label, hint string) string {
-	return lipgloss.NewStyle().Padding(1, 2).Render(strings.Join([]string{
-		styleLabel.Render(label),
-		styleHint.Render(hint),
-	}, "\n"))
-}
-
-// defaultSessionIndex 默认选中第一条历史（索引 1）；无历史时停在 "new session"（索引 0）。
-func (m Model) defaultSessionIndex() int {
-	if len(m.sessionList) > 0 {
-		return 1
-	}
-	return 0
-}
-
-// sessionVisibleCount 计算浮层里能完整显示的会话条数（每条占 2 行）。
-// 固定开销 = 状态栏 + 输入框 + 上下 padding 2 行 + 标题 + "new session" + 空行；
-// 高度未知或过小时至少显示 3 条。
-func (m Model) sessionVisibleCount() int {
-	overhead := statusBarHeight + inputBoxHeight + 5
-	return max(3, (m.height-overhead)/2)
-}
-
-func (m Model) renderSessionList() string {
-	items := make([]string, 0, len(m.sessionList)*2+4)
-	items = append(items, styleBold.Render("Sessions (↑↓ select, Enter confirm, Esc/q cancel):"))
-
-	// "new session" always at top (index 0)
-	newLine := "new session"
-	if m.sessionIndex == 0 {
-		items = append(items, styleSelected.Render("> "+newLine))
-	} else {
-		items = append(items, styleItem.Render("  "+newLine))
-	}
-	items = append(items, "") // spacer
-
-	if len(m.sessionList) == 0 {
-		items = append(items, styleDim.Render("  No saved sessions"))
-	} else {
-		// 历史过多时只渲染选中项附近的窗口，避免超出屏幕
-		visible := m.sessionVisibleCount()
-		n := len(m.sessionList)
-		start := 0
-		if n > visible {
-			start = min(max(m.sessionIndex-1-visible/2, 0), n-visible)
-		}
-		end := min(start+visible, n)
-		for i := start; i < end; i++ {
-			sess := m.sessionList[i]
-			displayIdx := i + 1
-			isSelected := displayIdx == m.sessionIndex
-			prefix := "  "
-			if isSelected {
-				prefix = "> "
-			}
-			name := sess.Name
-			if name == "" {
-				name = sess.ID
-			}
-			nameLine := prefix + name
-			if isSelected {
-				items = append(items, styleSelected.Render(nameLine))
-			} else {
-				items = append(items, styleItem.Render(nameLine))
-			}
-			timeStr := sess.UpdatedAt.Format("2006-01-02 15:04")
-			metaLine := fmt.Sprintf("    %s [%s] %s", timeStr, sess.Mode, sess.Model)
-			items = append(items, styleInfo.Render(metaLine))
+// exportSession writes the current conversation to a Markdown file and
+// reports the outcome for the conversation log.
+func (m *Model) exportSession(target string) string {
+	content := session.ExportMarkdown(m.manager.CurrentLines())
+	if dir := filepath.Dir(target); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "export failed: " + err.Error()
 		}
 	}
+	if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+		return "export failed: " + err.Error()
+	}
+	return "已导出会话到 " + target
+}
 
-	return lipgloss.NewStyle().Padding(1, 2).Render(strings.Join(items, "\n"))
+// copyCommand detects the platform clipboard helper for /copy.
+func copyCommand() (string, []string) {
+	candidates := [][]string{
+		{"pbcopy"},
+		{"wl-copy"},
+		{"xclip", "-selection", "clipboard"},
+		{"xsel", "--clipboard", "--input"},
+		{"clip.exe"},
+	}
+	for _, c := range candidates {
+		if path, err := exec.LookPath(c[0]); err == nil && path != "" {
+			return c[0], c
+		}
+	}
+	return "", nil
+}
+
+// handleCopyLastReply pipes the latest assistant reply into the system
+// clipboard; it reports the outcome as a system line.
+func (m Model) handleCopyLastReply(value string) (tea.Model, tea.Cmd) {
+	m.appendLine(session.Line{Type: "slash", Content: value})
+	last := ""
+	lines := m.manager.CurrentLines()
+	for i := len(lines) - 1; i >= 0; i-- {
+		if lines[i].Type == "assistant" && strings.TrimSpace(lines[i].Content) != "" {
+			last = lines[i].Content
+			break
+		}
+	}
+	if strings.TrimSpace(last) == "" {
+		m.appendLine(session.Line{Type: "system", Content: "没有可复制的助手回复"})
+		return m, nil
+	}
+	name, argv := copyCommand()
+	if name == "" {
+		m.appendLine(session.Line{Type: "system", Content: "未找到剪贴板工具（pbcopy/wl-copy/xclip/xsel/clip.exe）"})
+		return m, nil
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Stdin = strings.NewReader(last)
+	m.appendLine(session.Line{Type: "system", Content: "已复制最后一条助手回复到剪贴板"})
+	return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
+		if err != nil {
+			return copyErrMsg(err.Error())
+		}
+		return nil
+	})
 }
 
 func (m Model) renderSlashCompletion() string {
@@ -2119,10 +1321,11 @@ func buildSlashRender(suggestions []slash.Suggestion, selectedIndex int) string 
 	return lipgloss.NewStyle().PaddingLeft(1).Render(strings.Join(items, "\n"))
 }
 
+// inputStyle 输入框边框跟随模式主色：Shift+Tab 切换权限模式时边框即时变色。
 func (m Model) inputStyle() lipgloss.Style {
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("62")).
+		BorderForeground(modeColor(m.state.Mode)).
 		Padding(0, 1)
 }
 
@@ -2140,13 +1343,14 @@ func isTerminal() bool {
 
 // --- entry points ---
 
-func Run(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config) error {
+func Run(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config, todos *tools.TodoStore) error {
 	if !isTerminal() {
 		return RunLineMode(ctx, runner, manager, store, applier, state, cfg, os.Stdin, os.Stdout)
 	}
 	// Start with a new session on every launch
 	_, _ = manager.NewSession(state.Mode, state.Model, state.Workspace)
 	model := NewModel(ctx, runner, manager, store, applier, state, cfg)
+	model.todos = todos
 	options := []tea.ProgramOption{tea.WithInput(os.Stdin), tea.WithOutput(os.Stdout), tea.WithAltScreen(), tea.WithMouseCellMotion()}
 	program := tea.NewProgram(model, options...)
 

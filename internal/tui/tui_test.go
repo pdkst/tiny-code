@@ -146,7 +146,7 @@ func TestSlashCompletionTabAppliesSuggestion(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
 	model.input.SetValue("/h")
-	model.refreshSlashCompletion()
+	model.refreshCompletion()
 	if !model.slashOpen {
 		t.Fatal("expected slash completion to open")
 	}
@@ -161,7 +161,7 @@ func TestSlashCompletionEscCloses(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
 	model.input.SetValue("/h")
-	model.refreshSlashCompletion()
+	model.refreshCompletion()
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	next := updated.(Model)
 	if next.slashOpen {
@@ -174,7 +174,7 @@ func TestSlashCompletionEnterRunsSelectedCommand(t *testing.T) {
 	manager := newStubManager()
 	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
 	model.input.SetValue("/m")
-	model.refreshSlashCompletion()
+	model.refreshCompletion()
 	if !model.slashOpen {
 		t.Fatal("expected slash completion to open")
 	}
@@ -819,8 +819,8 @@ func TestAgentCommandOpensOverlay(t *testing.T) {
 		t.Fatalf("expected overlayAgent, got %v", next.overlay)
 	}
 	view := next.View()
-	if !strings.Contains(view, "Select agent") {
-		t.Fatalf("expected view to contain 'Select agent', got:\n%s", view)
+	if !strings.Contains(view, "Agent（↑↓ 选择") {
+		t.Fatalf("expected view to contain agent picker header, got:\n%s", view)
 	}
 	if !strings.Contains(view, "default") {
 		t.Fatalf("expected default agent in view, got:\n%s", view)

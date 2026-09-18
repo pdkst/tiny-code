@@ -5,8 +5,11 @@ type NewCommand struct{}
 
 func (c *NewCommand) Name() string        { return "/new" }
 func (c *NewCommand) Usage() string       { return "/new" }
-func (c *NewCommand) Description() string { return "create new session" }
-func (c *NewCommand) Aliases() []string   { return nil }
+func (c *NewCommand) Description() string { return "新建会话" }
+func (c *NewCommand) Aliases() []string   { return []string{"/reset"} }
+func (c *NewCommand) Match(input string) bool {
+	return matchName(input, "/new")
+}
 
 func (c *NewCommand) Handle(input string) Result {
 	return Result{

@@ -22,9 +22,12 @@ type SkillCommand struct {
 }
 
 func (c *SkillCommand) Name() string        { return "/skill" }
-func (c *SkillCommand) Usage() string       { return "/skill [name]" }
-func (c *SkillCommand) Description() string { return "list skills or show one skill's instructions" }
+func (c *SkillCommand) Usage() string       { return "/skill [名称]" }
+func (c *SkillCommand) Description() string { return "查看技能列表或单个技能详情" }
 func (c *SkillCommand) Aliases() []string   { return nil }
+func (c *SkillCommand) Match(input string) bool {
+	return matchName(input, "/skill")
+}
 
 func (c *SkillCommand) Handle(input string) Result {
 	trimmed := strings.TrimSpace(input)
@@ -77,7 +80,7 @@ func (c *SkillCommand) Complete(input string) []Suggestion {
 		return nil
 	}
 	return []Suggestion{
-		{Value: "/skill", Display: "/skill [name]", Description: c.Description()},
+		{Value: "/skill", Display: "/skill [名称]", Description: c.Description()},
 	}
 }
 

@@ -115,7 +115,11 @@ func describeTasks(tasks []SubAgentTask) string {
 	}
 	lines := make([]string, 0, len(tasks))
 	for _, task := range tasks {
-		line := "- " + task.ID + " [" + task.Status + "] " + truncateTaskText(task.Task, 60)
+		line := "- " + task.ID + " [" + task.Status + "]"
+		if task.AgentType != "" {
+			line += " [" + task.AgentType + "]"
+		}
+		line += " " + truncateTaskText(task.Task, 60)
 		switch task.Status {
 		case "completed":
 			line += "\n  report: " + truncateTaskText(task.Summary, 200)

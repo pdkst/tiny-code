@@ -9,6 +9,7 @@ import (
 type Registry struct {
 	commands map[string]Command
 	aliases  map[string]string // alias → canonical name
+	order    []string          // registration order for deterministic matching
 }
 
 // NewRegistry creates a registry with all built-in commands registered.
@@ -34,12 +35,21 @@ func NewRegistry() *Registry {
 	r.Register(&InitCommand{})
 	r.Register(&CompactCommand{})
 	r.Register(&MemoryCommand{})
+	r.Register(&TodosCommand{})
+	r.Register(&StatusCommand{})
+	r.Register(&ContextCommand{})
+	r.Register(&CostCommand{})
+	r.Register(&ExportCommand{})
+	r.Register(&CopyCommand{})
 	return r
 }
 
 // Register adds a command and its aliases to the registry.
 func (r *Registry) Register(cmd Command) {
 	name := cmd.Name()
+	if _, exists := r.commands[name]; !exists {
+		r.order = append(r.order, name)
+	}
 	r.commands[name] = cmd
 	// Register command-defined aliases
 	for _, alias := range cmd.Aliases() {
@@ -58,29 +68,34 @@ func (r *Registry) resolve(name string) Command {
 	return nil
 }
 
+// match finds the command whose Match accepts the input: exact alias match
+// first, then each registered command's own Match in registration order.
+func (r *Registry) match(input string) Command {
+	if alias, ok := r.aliases[input]; ok {
+		return r.commands[alias]
+	}
+	for _, name := range r.order {
+		if cmd := r.commands[name]; cmd.Match(input) {
+			return cmd
+		}
+	}
+	// Aliases with arguments (e.g. "/history extra") fall back to canonical.
+	if i := strings.IndexByte(input, ' '); i > 0 {
+		if alias, ok := r.aliases[input[:i]]; ok {
+			return r.commands[alias]
+		}
+	}
+	return nil
+}
+
 // Handle dispatches input to the appropriate command.
 func (r *Registry) Handle(input string) Result {
 	trimmed := strings.TrimSpace(input)
 	if !strings.HasPrefix(trimmed, "/") {
 		return Result{}
 	}
-	cmd := r.resolve(trimmed)
-	if cmd != nil {
+	if cmd := r.match(trimmed); cmd != nil {
 		return cmd.Handle(trimmed)
-	}
-	// Try prefix match for /mode <arg>, /rename <arg>, /agent <arg>,
-	// /skill <name>, /mcp <subcommand>, /memory [open]
-	for prefix, name := range map[string]string{
-		"/mode ":   "/mode",
-		"/rename ": "/rename",
-		"/agent ":  "/agent",
-		"/skill ":  "/skill",
-		"/mcp ":    "/mcp",
-		"/memory ": "/memory",
-	} {
-		if strings.HasPrefix(trimmed, prefix) {
-			return r.commands[name].Handle(trimmed)
-		}
 	}
 	return Result{Handled: true, Output: "unknown command: " + trimmed}
 }
@@ -91,33 +106,59 @@ func (r *Registry) CompletePublic(input string) []Suggestion {
 	if !strings.HasPrefix(trimmed, "/") {
 		return nil
 	}
-	// Check /mode and /memory sub-completions
-	for prefix, name := range map[string]string{"/mode": "/mode", "/memory": "/memory"} {
-		if strings.HasPrefix(trimmed, prefix) {
-			if cmd := r.resolve(name); cmd != nil {
-				suggestions := cmd.Complete(trimmed)
-				if len(suggestions) > 0 {
-					return suggestions
-				}
-			}
+	// The command owning this input completes its own arguments first
+	// (/mode w, /memory o, /skill n…).
+	if cmd := r.match(trimmed); cmd != nil {
+		if suggestions := cmd.Complete(trimmed); len(suggestions) > 0 {
+			return suggestions
 		}
 	}
 	return r.completeCommandSuggestions(trimmed)
 }
 
-// Commands returns all registered command definitions.
+// lookupDef returns the CommandDef for a canonical command name (/help uses
+// it to render the grouped listing).
+func (r *Registry) lookupDef(name string) (CommandDef, bool) {
+	cmd, ok := r.commands[name]
+	if !ok {
+		return CommandDef{}, false
+	}
+	return CommandDef{Name: cmd.Name(), Usage: cmd.Usage(), Description: cmd.Description()}, true
+}
+
+// RegisterPrompt adds a custom prompt command unless a command (or alias)
+// with the same name already exists — built-ins always win. Reports whether
+// the command was registered.
+func (r *Registry) RegisterPrompt(cmd Command) bool {
+	if _, exists := r.commands[cmd.Name()]; exists {
+		return false
+	}
+	if _, exists := r.aliases[cmd.Name()]; exists {
+		return false
+	}
+	r.Register(cmd)
+	return true
+}
+
+// Commands returns all registered command definitions (main names first, then
+// aliases pointing at their canonical command).
 func (r *Registry) Commands() []CommandDef {
 	defs := make([]CommandDef, 0, len(r.commands)+len(r.aliases))
-	for _, cmd := range r.commands {
+	for _, name := range r.order {
+		cmd := r.commands[name]
 		defs = append(defs, CommandDef{
 			Name:        cmd.Name(),
 			Usage:       cmd.Usage(),
 			Description: cmd.Description(),
 		})
 	}
-	// Add aliases as separate defs
-	for alias, canonical := range r.aliases {
-		if cmd, ok := r.commands[canonical]; ok {
+	aliases := make([]string, 0, len(r.aliases))
+	for alias := range r.aliases {
+		aliases = append(aliases, alias)
+	}
+	sort.Strings(aliases)
+	for _, alias := range aliases {
+		if cmd, ok := r.commands[r.aliases[alias]]; ok {
 			defs = append(defs, CommandDef{
 				Name:        alias,
 				Usage:       alias,
@@ -131,11 +172,13 @@ func (r *Registry) Commands() []CommandDef {
 // ApplySuggestion applies a suggestion to the current input.
 func (r *Registry) ApplySuggestion(input string, suggestion Suggestion) string {
 	trimmed := strings.TrimSpace(input)
-	// Delegate to the command's ApplySuggestion when input starts with the command prefix
-	if strings.HasPrefix(trimmed, "/mode") {
-		if cmd := r.resolve("/mode"); cmd != nil {
+	// Argument-level suggestions (e.g. "write" for /mode) are applied by the
+	// command that owns the input.
+	if !strings.HasPrefix(suggestion.Value, "/") {
+		if cmd := r.match(trimmed); cmd != nil {
 			return cmd.ApplySuggestion(trimmed, suggestion)
 		}
+		return suggestion.Value
 	}
 	// If suggestion is an alias, find the canonical command name
 	canonical := suggestion.Value
@@ -152,10 +195,10 @@ func (r *Registry) ApplySuggestion(input string, suggestion Suggestion) string {
 func (r *Registry) completeCommandSuggestions(input string) []Suggestion {
 	prefix := strings.TrimPrefix(input, "/")
 	suggestions := make([]Suggestion, 0)
-	// Collect main commands
-	for _, cmd := range r.commands {
-		name := strings.TrimPrefix(cmd.Name(), "/")
-		if prefix == "" || strings.HasPrefix(name, prefix) {
+	// Main commands, in registration order (registry output is sorted below).
+	for _, name := range r.order {
+		cmd := r.commands[name]
+		if prefix == "" || strings.HasPrefix(strings.TrimPrefix(name, "/"), prefix) {
 			suggestions = append(suggestions, Suggestion{
 				Value:       cmd.Name(),
 				Display:     cmd.Usage(),
@@ -163,10 +206,10 @@ func (r *Registry) completeCommandSuggestions(input string) []Suggestion {
 			})
 		}
 	}
-	// Collect aliases
+	// Aliases come after main names; they stay discoverable without crowding
+	// the top of the list.
 	for alias, canonical := range r.aliases {
-		aliasPrefix := strings.TrimPrefix(alias, "/")
-		if prefix == "" || strings.HasPrefix(aliasPrefix, prefix) {
+		if prefix == "" || strings.HasPrefix(strings.TrimPrefix(alias, "/"), prefix) {
 			if cmd, ok := r.commands[canonical]; ok {
 				suggestions = append(suggestions, Suggestion{
 					Value:       alias,
@@ -176,7 +219,6 @@ func (r *Registry) completeCommandSuggestions(input string) []Suggestion {
 			}
 		}
 	}
-	// Sort alphabetically
 	sort.Slice(suggestions, func(i, j int) bool {
 		return suggestions[i].Value < suggestions[j].Value
 	})

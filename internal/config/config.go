@@ -53,12 +53,20 @@ type AgentConfig struct {
 	Name string `json:"name"`
 }
 
-// AgentDef describes a selectable agent persona: display metadata plus the
-// system prompt injected into every LLM request while it is active.
+// AgentDef describes a selectable agent: display metadata plus the system
+// prompt injected into LLM requests. The same pool serves the main
+// conversation persona (/agent) and the sub_agent subagent_type selection.
+// Tools restricts a sub-agent to a tool whitelist (empty = the default
+// read-only set); Model overrides the model used for the sub-agent run
+// (empty = inherit the parent conversation's model); Source records where
+// the definition came from ("builtin", "user" or "project").
 type AgentDef struct {
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	Prompt      string `json:"prompt"`
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Prompt      string   `json:"prompt"`
+	Tools       []string `json:"tools,omitempty"`
+	Model       string   `json:"model,omitempty"`
+	Source      string   `json:"source,omitempty"`
 }
 
 // DefaultSystemPrompt is the built-in coding assistant persona, also the
@@ -150,13 +158,18 @@ func (c *Config) AgentsPath() string {
 	return filepath.Join(homeDir, ".tinycode", "agents.json")
 }
 
-// AgentList returns the agent persona definitions, falling back to defaults
-// when none were loaded from disk.
+// AgentList returns the full agent pool: agents.json personas (or the
+// built-in defaults) overlaid with Claude-Code-style agent md files from
+// ~/.tinycode/agents and <workspace>/.tinycode/agents. Re-scanned per call so
+// file edits take effect without a restart.
 func (c *Config) AgentList() []AgentDef {
-	if len(c.AgentDefs) > 0 {
-		return c.AgentDefs
+	base := c.AgentDefs
+	if len(base) > 0 {
+		base = append([]AgentDef(nil), base...)
+	} else {
+		base = defaultAgents()
 	}
-	return defaultAgents()
+	return mergeAgentDefs(base, discoverAgentMDFiles(c.Workspace.Root))
 }
 
 // AgentPrompt returns the system prompt of the active agent persona. Unknown
@@ -396,27 +409,31 @@ func defaultModels() map[string][]ModelInfo {
 }
 
 // defaultAgents lists the built-in agent personas shown in /agent. User lists
-// in ~/.tinycode/agents.json replace these entirely (see loadAgents).
+// in ~/.tinycode/agents.json replace these entirely (see loadAgents); agent
+// md files overlay both (see agentfile.go).
 func defaultAgents() []AgentDef {
 	return []AgentDef{
-		{Name: "default", Description: "general coding assistant", Prompt: DefaultSystemPrompt},
+		{Name: "default", Description: "general coding assistant", Prompt: DefaultSystemPrompt, Source: "builtin"},
 		{
 			Name:        "architect",
 			Description: "design and exploration, no code changes",
 			Prompt: "You are tiny-code running as an architect agent. Focus on understanding and designing: explore the codebase with read/search tools, discuss structure, trade-offs and implementation plans. " +
 				"Prefer explanations and plans over making changes; only write files when the user explicitly asks for it.",
+			Source: "builtin",
 		},
 		{
 			Name:        "reviewer",
 			Description: "code review and risk analysis",
 			Prompt: "You are tiny-code running as a code reviewer agent. Read the relevant files, then report concrete findings: correctness bugs, security issues, performance risks and style violations. " +
 				"Cite file paths and line references for every finding, order findings by severity, and keep summaries short. Do not modify files.",
+			Source: "builtin",
 		},
 		{
 			Name:        "writer",
 			Description: "documentation and writing tasks",
 			Prompt: "You are tiny-code running as a writer agent specialized in documentation and prose. Draft, edit and improve markdown documents, comments and README files. " +
 				"Match the language of the user's request, prefer clear complete sentences, and keep code examples minimal and correct.",
+			Source: "builtin",
 		},
 	}
 }
@@ -636,6 +653,9 @@ func loadAgents(cfg *Config, path string) error {
 	for _, a := range userAgents {
 		if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Prompt) == "" {
 			continue // drop unusable entries instead of failing the whole load
+		}
+		if a.Source == "" {
+			a.Source = "user" // agents.json entries live in the user home
 		}
 		defs = append(defs, a)
 	}

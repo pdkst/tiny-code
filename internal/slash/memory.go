@@ -13,8 +13,11 @@ type MemoryCommand struct{}
 
 func (c *MemoryCommand) Name() string        { return "/memory" }
 func (c *MemoryCommand) Usage() string       { return "/memory [open]" }
-func (c *MemoryCommand) Description() string { return "view/edit AGENTS.md workspace instructions" }
+func (c *MemoryCommand) Description() string { return "查看/编辑 AGENTS.md 工作区指令" }
 func (c *MemoryCommand) Aliases() []string   { return nil }
+func (c *MemoryCommand) Match(input string) bool {
+	return matchName(input, "/memory")
+}
 
 func (c *MemoryCommand) Handle(input string) Result {
 	trimmed := strings.TrimSpace(input)
@@ -37,7 +40,7 @@ func (c *MemoryCommand) Complete(input string) []Suggestion {
 	}
 	prefix := strings.TrimSpace(strings.TrimPrefix(trimmed, "/memory "))
 	if prefix == "" || strings.HasPrefix("open", prefix) {
-		return []Suggestion{{Value: "/memory open", Display: "/memory open", Description: "open AGENTS.md in $EDITOR"}}
+		return []Suggestion{{Value: "/memory open", Display: "/memory open", Description: "用 $EDITOR 打开 AGENTS.md"}}
 	}
 	return nil
 }
