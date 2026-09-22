@@ -13,14 +13,18 @@ import (
 
 // Line represents a single line in session history.
 type Line struct {
-	Type       string    `json:"type"`        // "user", "assistant", "tool", "slash", "system", "clear", "compact", "changes"
-	Content    string    `json:"content"`     // main content
-	Thinking   string    `json:"thinking"`    // thinking content (hidden by default)
-	ToolName   string    `json:"tool_name"`   // only for tool type
-	ToolInput  string    `json:"tool_input"`  // tool call input parameters (JSON or text)
-	ToolOutput string    `json:"tool_output"` // tool execution output
-	Duration   string    `json:"duration"`    // tool execution duration
-	Failed     bool      `json:"failed"`      // tool execution failed
+	Type       string `json:"type"`        // "user", "assistant", "tool", "slash", "system", "clear", "compact", "changes"
+	Content    string `json:"content"`     // main content
+	Thinking   string `json:"thinking"`    // thinking content (hidden by default)
+	ToolName   string `json:"tool_name"`   // only for tool type
+	ToolInput  string `json:"tool_input"`  // tool call input parameters (JSON or text)
+	ToolOutput string `json:"tool_output"` // tool execution output
+	Duration   string `json:"duration"`    // tool execution duration
+	Failed     bool   `json:"failed"`      // tool execution failed
+	// SubAgentID links a sub_agent dispatch (and the task_output call that
+	// collects its report) to the replay pane, so history reloads can reopen
+	// the same agent's modal.
+	SubAgentID string    `json:"sub_agent_id,omitempty"`
 	Timestamp  time.Time `json:"timestamp"`
 }
 

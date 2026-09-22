@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -156,6 +157,11 @@ type Model struct {
 	subAgentByLine map[int]string // session line index -> sub-agent pane id
 	activeSub      string         // pane id currently displayed ("" = none)
 	fileView       *fileViewPane  // file tool viewer ("" activeSub equivalent)
+	// subMeta 记录每个子任务 id 的任务文本与 subagent_type（来自派发行输入），
+	// 让 task_output 结果卡以同一个 agent 身份渲染摘要。
+	subMeta map[string]subMeta
+	// subLinkLen 缓存已建立行关联时的行数：行数没变就不重扫历史。
+	subLinkLen int
 	// Workspace changes observed during the current agent turn, summarized in
 	// a card when the run finishes.
 	turnChanges   []changeEntry
@@ -236,6 +242,8 @@ func NewModel(ctx context.Context, runner Runner, manager SessionManager, store 
 		toggleTargets:     make(map[int]toggleLine),
 		subPanes:          make(map[string]*subAgentPane),
 		subAgentByLine:    make(map[int]string),
+		subMeta:           make(map[string]subMeta),
+		subLinkLen:        -1,
 		turnChangeIdx:     make(map[string]int),
 		mouseEnabled:      true,
 	}
@@ -564,12 +572,14 @@ func (m *Model) activePane() *subAgentPane {
 // toggleSubPane opens/closes the replay pane for a sub-agent run. Clicking a
 // different sub_agent line switches panes. A pane the start event hasn't
 // created yet (running card clicked at dispatch time) gets a placeholder that
-// the incoming events then fill.
+// the incoming events then fill; a pane whose run only exists in persisted
+// history (session reload) is rebuilt from the session lines instead.
 func (m *Model) toggleSubPane(id string) {
 	pane := m.subPanes[id]
 	if pane == nil {
 		pane = newSubAgentPane(id, "")
 		m.subPanes[id] = pane
+		m.seedSubPaneFromHistory(pane, id)
 	}
 	if m.activeSub == id {
 		m.activeSub = ""
@@ -578,6 +588,133 @@ func (m *Model) toggleSubPane(id string) {
 	m.activeSub = id
 	m.fileView = nil // floating panes are mutually exclusive
 	m.ensureSubPaneLayout(pane)
+}
+
+// subMeta is the display identity of one delegated run: the task text and the
+// subagent_type it was dispatched with.
+type subMeta struct {
+	task      string
+	agentType string
+}
+
+// subLineID derives the sub-agent id a tool line belongs to: the persisted
+// SubAgentID, else the id quoted in a background dispatch output ("sub-agent
+// <id> dispatched …", older sessions), else a synthetic history id so the
+// line still opens a result modal after reload.
+func subLineID(l session.Line, idx int) string {
+	if l.SubAgentID != "" {
+		return l.SubAgentID
+	}
+	if rest, ok := strings.CutPrefix(l.ToolOutput, "sub-agent "); ok {
+		if id, tail, found := strings.Cut(rest, " "); found && strings.HasPrefix(tail, "dispatched") {
+			return id
+		}
+	}
+	return fmt.Sprintf("hist:%d", idx)
+}
+
+// taskIDFromInput parses task_id from a task_output call's JSON input.
+func taskIDFromInput(input string) string {
+	var raw map[string]interface{}
+	if err := json.Unmarshal([]byte(input), &raw); err != nil {
+		return ""
+	}
+	id, _ := raw["task_id"].(string)
+	return strings.TrimSpace(id)
+}
+
+// subAgentTaskMeta parses task and subagent_type from a sub_agent input JSON.
+func subAgentTaskMeta(input string) (task, agentType string) {
+	var raw map[string]interface{}
+	if err := json.Unmarshal([]byte(input), &raw); err != nil {
+		return "", ""
+	}
+	task, _ = raw["task"].(string)
+	agentType, _ = raw["subagent_type"].(string)
+	return task, agentType
+}
+
+// taskReportFromOutput strips the task_output wrapper ("task <id> completed:")
+// so the seeded pane shows the bare report; other shapes pass through whole.
+func taskReportFromOutput(id, out string) string {
+	if report, ok := strings.CutPrefix(out, "task "+id+" completed:\n"); ok {
+		return report
+	}
+	return out
+}
+
+// relinkSubLines rebuilds the session line -> sub-agent id links from the
+// persisted lines (sub_agent dispatches plus the task_output calls that
+// collected their reports), so history reloads and session switches keep the
+// cards clickable as the same agent. Runs only when the line count changed.
+func (m *Model) relinkSubLines() {
+	lines := m.manager.CurrentLines()
+	if len(lines) == m.subLinkLen {
+		return
+	}
+	m.subLinkLen = len(lines)
+	m.subAgentByLine = make(map[int]string, len(m.subAgentByLine))
+	for i, l := range lines {
+		if l.Type != "tool" {
+			continue
+		}
+		switch l.ToolName {
+		case "sub_agent":
+			id := subLineID(l, i)
+			m.subAgentByLine[i] = id
+			if task, agentType := subAgentTaskMeta(l.ToolInput); task != "" {
+				m.subMeta[id] = subMeta{task: task, agentType: agentType}
+			}
+		case "task_output":
+			if id := taskIDFromInput(l.ToolInput); id != "" {
+				m.subAgentByLine[i] = id
+			}
+		}
+	}
+}
+
+// seedSubPaneFromHistory rebuilds a replay pane that has no live state (the
+// session was reloaded): task and type come from the dispatch line, the
+// report from the task_output result — or the synchronous sub_agent output —
+// so the modal shows the same content the live replay did.
+func (m *Model) seedSubPaneFromHistory(pane *subAgentPane, id string) {
+	var task, agentType, dispatchOut, report string
+	for i, l := range m.manager.CurrentLines() {
+		if l.Type != "tool" {
+			continue
+		}
+		switch l.ToolName {
+		case "sub_agent":
+			if subLineID(l, i) != id {
+				continue
+			}
+			task, agentType = subAgentTaskMeta(l.ToolInput)
+			dispatchOut = l.ToolOutput
+		case "task_output":
+			if taskIDFromInput(l.ToolInput) != id {
+				continue
+			}
+			report = taskReportFromOutput(id, l.ToolOutput)
+		}
+	}
+	if task == "" && report == "" && dispatchOut == "" {
+		return // nothing persisted for this id; keep the empty placeholder
+	}
+	if task == "" {
+		task = id
+	}
+	pane.task = task
+	pane.agentType = agentType
+	if report == "" {
+		report = dispatchOut // a synchronous run's output is the report itself
+	}
+	if report != "" {
+		pane.lines = append(pane.lines,
+			session.Line{Type: "user", Content: task},
+			session.Line{Type: "assistant", Content: report})
+	} else {
+		pane.lines = append(pane.lines, session.Line{Type: "user", Content: task})
+	}
 }
 
 // subPaneBadges snapshots the live state of all sub-agent panes for rendering.
@@ -686,6 +823,8 @@ func (m *Model) finishSubPanes() {
 func (m *Model) clearSubPanes() {
 	m.subPanes = make(map[string]*subAgentPane)
 	m.subAgentByLine = make(map[int]string)
+	m.subMeta = make(map[string]subMeta)
+	m.subLinkLen = -1 // 行关联随会话失效，下次渲染重建
 	m.activeSub = ""
 	m.fileView = nil
 	m.resetTurnChanges()
@@ -710,6 +849,7 @@ func revealPos(s string, pos int) int {
 
 func (m *Model) renderLines() string {
 	m.toggleTargets = make(map[int]toggleLine)
+	m.relinkSubLines()
 	badges, pending := m.subPaneBadges()
 	// 空会话且无流式内容时，顶部先给一条品牌横幅（占位行参与行号计数，
 	// 必须经 renderConversation 的 header 计入，否则点击目标整体错位）。
@@ -734,6 +874,7 @@ func (m *Model) renderLines() string {
 		targets:           m.toggleTargets,
 		subAgentLines:     m.subAgentByLine,
 		subBadges:         badges,
+		subMeta:           m.subMeta,
 		pendingPanes:      pending,
 	})
 	return content
@@ -869,6 +1010,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Duration:   msg.call.Duration.String(),
 			ToolOutput: msg.call.Output,
 			Failed:     !msg.call.Succeeded,
+			SubAgentID: msg.call.SubAgentID,
 		})
 		m.expandedTools[len(m.manager.CurrentLines())-1] = false
 		if msg.call.Name == "todo_write" {

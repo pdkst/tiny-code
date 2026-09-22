@@ -85,6 +85,9 @@ type convView struct {
 	// subBadges carries the live state of running sub-agent panes so tool
 	// lines linked to one render a "运行中" header instead of a finished ✓.
 	subBadges map[string]subPaneBadge
+	// subMeta carries each delegated run's task text and subagent_type so a
+	// task_output line can render as the same agent's card (◈ 子任务).
+	subMeta map[string]subMeta
 	// pendingPanes lists running panes with no linked tool line yet (the
 	// sub_agent call is still executing); each gets a synthesized live card
 	// at the bottom so the run is visible and clickable from dispatch time.
@@ -226,9 +229,23 @@ func renderConversation(v convView) string {
 		case "tool":
 			gap()
 			fileView := isFileTool(line.ToolName) && !line.Failed
+			// 收取后台报告的 task_output 行以同一个 agent 身份呈现：卡名、
+			// 图标、方框与摘要（类型 · 任务）都用 sub_agent 的，点击同样打开
+			// 该 agent 的回放模态框，而不是把结果平铺进对话。
+			name, input := line.ToolName, line.ToolInput
+			if line.ToolName == "task_output" {
+				if id := v.subAgentLines[i]; id != "" {
+					name = "sub_agent"
+					input = `{"task":"` + id + `"}`
+					if meta, ok := v.subMeta[id]; ok && meta.task != "" {
+						raw, _ := json.Marshal(map[string]string{"task": meta.task, "subagent_type": meta.agentType})
+						input = string(raw)
+					}
+				}
+			}
 			card := toolCard{
-				Name:     line.ToolName,
-				Input:    line.ToolInput,
+				Name:     name,
+				Input:    input,
 				Output:   line.ToolOutput,
 				Duration: line.Duration,
 				Failed:   line.Failed,

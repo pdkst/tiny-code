@@ -279,9 +279,15 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 			}
-			// Then try tool expansion (file tools open the floating viewer)
+			// Then try tool expansion (file tools open the floating viewer,
+			// sub_agent/task_output lines open the agent's replay modal)
 			for i := len(lines) - 1; i >= 0; i-- {
 				if lines[i].Type == "tool" {
+					if id := m.subAgentByLine[i]; id != "" {
+						m.toggleSubPane(id)
+						m.updateViewportStreaming()
+						return m, nil
+					}
 					if isFileTool(lines[i].ToolName) && !lines[i].Failed {
 						m.openFileView(i)
 					} else {

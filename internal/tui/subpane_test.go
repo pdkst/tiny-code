@@ -186,6 +186,153 @@ func TestSubAgentOverlayFloatsWithCloseChip(t *testing.T) {
 	}
 }
 
+// TestTaskOutputRendersAsSameAgent verifies the report-collection line wears
+// the dispatching agent's identity (same box, same 类型·任务 summary) and
+// opens the same replay modal instead of flattening into the conversation.
+func TestTaskOutputRendersAsSameAgent(t *testing.T) {
+	model := newTestModel(t)
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"start","task":"扫描代码","agentType":"explorer","bg":true`)))
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"text","text":"最终报告"`)))
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"done"`)))
+	updated, _ := model.Update(toolMsg{call: agent.ToolCall{
+		Name: "sub_agent", Input: `{"task":"扫描代码","subagent_type":"explorer"}`,
+		Output: "sub-agent sub-1 dispatched in background. …", SubAgentID: "sub-1", SubAgentAsync: true,
+	}})
+	model = updated.(Model)
+	updated, _ = model.Update(toolMsg{call: agent.ToolCall{
+		Name: "task_output", Input: `{"task_id":"sub-1"}`,
+		Output: "task sub-1 completed:\n最终报告", Succeeded: true,
+	}})
+	model = updated.(Model)
+
+	content := model.renderLines()
+	if got := strings.Count(content, "explorer · 扫描代码"); got < 2 {
+		t.Fatalf("dispatch and result cards should share the agent summary, got %d:\n%s", got, content)
+	}
+	row := -1
+	for i, l := range strings.Split(content, "\n") {
+		if strings.Contains(l, "子任务") {
+			row = i // last one = the result card
+		}
+	}
+	if row < 0 {
+		t.Fatal("result card not rendered")
+	}
+	// 点击结果行打开同一个回放模态框，不平铺。
+	updated, _ = model.Update(mouseClickAt(2, row+1))
+	model = updated.(Model)
+	if model.activeSub != "sub-1" {
+		t.Fatalf("clicking the result should open the replay modal, activeSub=%q", model.activeSub)
+	}
+	if model.expandedTools[len(model.manager.CurrentLines())-1] {
+		t.Fatal("result line must not expand in place")
+	}
+	if view := model.View(); !strings.Contains(view, "子任务 · explorer: 扫描代码") {
+		t.Fatalf("modal should show the agent title:\n%s", view)
+	}
+}
+
+// TestHistoryReloadSeedsResultModal verifies a reloaded session (no live
+// panes) still opens the agent's modal from both the dispatch and the
+// report-collection card, rebuilt from the persisted lines.
+func TestHistoryReloadSeedsResultModal(t *testing.T) {
+	model := newTestModel(t)
+	model.appendLine(session.Line{
+		Type: "tool", ToolName: "sub_agent",
+		ToolInput:  `{"task":"深挖问题","subagent_type":"explorer"}`,
+		ToolOutput: "sub-agent sub-9 dispatched in background. …",
+		SubAgentID: "sub-9",
+	})
+	model.appendLine(session.Line{
+		Type: "tool", ToolName: "task_output",
+		ToolInput:  `{"task_id":"sub-9"}`,
+		ToolOutput: "task sub-9 completed:\n这是完整报告",
+		Duration:   "1.2s",
+	})
+	content := model.renderLines()
+	var rows []int
+	for i, l := range strings.Split(content, "\n") {
+		if strings.Contains(l, "子任务") {
+			rows = append(rows, i)
+		}
+	}
+	if len(rows) != 2 {
+		t.Fatalf("dispatch and result cards should both render as the agent, got %d:\n%s", len(rows), content)
+	}
+	// 点击收取行打开还原出的模态框。
+	updated, _ := model.Update(mouseClickAt(2, rows[1]+1))
+	model = updated.(Model)
+	if model.activeSub != "sub-9" {
+		t.Fatalf("result card should open the pane, activeSub=%q", model.activeSub)
+	}
+	pane := model.subPanes["sub-9"]
+	if pane == nil || pane.task != "深挖问题" || pane.agentType != "explorer" {
+		t.Fatalf("pane should be seeded from history: %+v", pane)
+	}
+	if len(pane.lines) != 2 || pane.lines[1].Content != "这是完整报告" {
+		t.Fatalf("pane should hold task + bare report: %+v", pane.lines)
+	}
+	if view := model.View(); !strings.Contains(view, "这是完整报告") {
+		t.Fatalf("modal should show the persisted report:\n%s", view)
+	}
+	// 关闭后点派发行，重开的是同一个 agent 面板。
+	model.toggleSubPane("sub-9") // close
+	if model.activeSub != "" {
+		t.Fatal("pane should be closed first")
+	}
+	updated, _ = model.Update(mouseClickAt(2, rows[0]+1))
+	model = updated.(Model)
+	if model.activeSub != "sub-9" {
+		t.Fatalf("dispatch card should reopen the same agent pane, activeSub=%q", model.activeSub)
+	}
+}
+
+// TestLegacyLinesStillOpenModal covers sessions persisted before SubAgentID:
+// the dispatch id is recovered from the output text, and a synchronous
+// sub_agent line falls back to a synthetic history id — both open the modal
+// instead of flattening into the conversation.
+func TestLegacyLinesStillOpenModal(t *testing.T) {
+	model := newTestModel(t)
+	model.appendLine(session.Line{
+		Type: "tool", ToolName: "sub_agent",
+		ToolInput:  `{"task":"旧后台任务","subagent_type":"scout"}`,
+		ToolOutput: "sub-agent sub-old-1 dispatched in background. …",
+	})
+	model.appendLine(session.Line{
+		Type: "tool", ToolName: "task_output",
+		ToolInput:  `{"task_id":"sub-old-1"}`,
+		ToolOutput: "task sub-old-1 completed:\n旧报告",
+	})
+	model.appendLine(session.Line{
+		Type: "tool", ToolName: "sub_agent",
+		ToolInput:  `{"task":"旧同步任务"}`,
+		ToolOutput: "旧同步报告内容",
+	})
+	content := model.renderLines()
+	if got := strings.Count(content, "scout · 旧后台任务"); got < 2 {
+		t.Fatalf("legacy dispatch and result cards should share the agent summary, got %d:\n%s", got, content)
+	}
+	// 同步行（无法提取 id）也能打开还原的结果模态框。
+	var rows []int
+	for i, l := range strings.Split(content, "\n") {
+		if strings.Contains(l, "旧同步任务") {
+			rows = append(rows, i)
+		}
+	}
+	if len(rows) == 0 {
+		t.Fatalf("legacy sync card not rendered:\n%s", content)
+	}
+	updated, _ := model.Update(mouseClickAt(2, rows[len(rows)-1]+1))
+	model = updated.(Model)
+	if model.activeSub == "" {
+		t.Fatal("legacy sync card should open a seeded modal")
+	}
+	pane := model.subPanes[model.activeSub]
+	if pane == nil || pane.task != "旧同步任务" || len(pane.lines) != 2 || pane.lines[1].Content != "旧同步报告内容" {
+		t.Fatalf("legacy sync pane should be seeded from its output: %+v", pane)
+	}
+}
+
 // TestRunningSubAgentCardVisibleBeforeCompletion verifies the async dispatch
 // UX: the moment the start event arrives — long before the sub_agent tool call
 // returns — a live "运行中" card shows in the conversation and clicking it
