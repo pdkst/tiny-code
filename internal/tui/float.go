@@ -10,10 +10,11 @@ import (
 	"tiny-code/internal/session"
 )
 
-// Floating panes: the right side of the terminal can host a hover window —
-// a file viewer opened by clicking a file tool card, or the sub-agent replay.
-// Panes float OVER the conversation: the main viewport always keeps the full
-// width, so opening or closing one never reflows or rescrolls the chat.
+// Floating panes: the file viewer opened from file tool cards docks to the
+// right side of the terminal; the sub-agent replay floats as a large centered
+// box OVER the conversation. Both hover above the chat — the main viewport
+// always keeps the full width, so opening or closing one never reflows or
+// rescrolls the conversation.
 
 // maxFileViewLines caps the content rendered inside the file viewer so a
 // pathological read can't stall the TUI.
@@ -37,12 +38,13 @@ func (m *Model) floatOpen() bool { return m.fileView != nil || m.activeSub != ""
 
 // layoutPanes sizes the open floating panes for the current terminal size.
 func (m *Model) layoutPanes() {
-	w, h := m.paneVpSize()
 	if pane := m.activePane(); pane != nil {
+		w, h := m.subOverlayVpSize()
 		pane.vp = viewport.New(w, h)
 		pane.repaint(w, true)
 	}
 	if m.fileView != nil {
+		w, h := m.paneVpSize()
 		m.fileView.layout(w, h)
 	}
 }
@@ -51,10 +53,58 @@ func (m *Model) paneVpSize() (int, int) {
 	return max(20, m.floatPaneWidth()-4), m.paneBodyHeight()
 }
 
+// --- sub-agent overlay: a centered box floating over the conversation ---
+
+// subOverlayVMargin is how many body rows of chat stay visible above and
+// below the sub-agent overlay box, so it reads as hovering over the
+// conversation rather than replacing it.
+const subOverlayVMargin = 1
+
+// subOverlayCloseZone is the header's right-edge column range that acts as
+// the ✕ close button.
+const subOverlayCloseZone = 12
+
+// subOverlayHeaderY is the screen row of the overlay's header bar (below the
+// status bar and the top chat margin).
+const subOverlayHeaderY = 1 + subOverlayVMargin
+
+// subOverlayWidth is the overlay's width: about four fifths of the terminal
+// so the conversation peeks out on both sides; narrow terminals use what
+// there is.
+func (m *Model) subOverlayWidth() int {
+	w := m.width * 4 / 5
+	if w < 60 {
+		w = min(m.width, 60)
+	}
+	return max(20, w)
+}
+
+func (m *Model) subOverlayX() int { return max(0, (m.width-m.subOverlayWidth())/2) }
+
+// subOverlayVpSize sizes the replay viewport inside the overlay box (minus
+// box borders/padding and the header bar).
+func (m *Model) subOverlayVpSize() (int, int) {
+	return max(20, m.subOverlayWidth()-4), max(4, m.paneBodyHeight()-2*subOverlayVMargin)
+}
+
+// pointInSubOverlay reports whether a screen position lands on the floating
+// sub-agent overlay (header bar or box), which routes mouse events to the
+// pane instead of the chat underneath.
+func (m Model) pointInSubOverlay(x, y int) bool {
+	pane := m.activePane()
+	if pane == nil || pane.vp.Height <= 0 {
+		return false
+	}
+	left := m.subOverlayX()
+	right := left + m.subOverlayWidth()
+	bottom := subOverlayHeaderY + 2 + pane.vp.Height // header + box borders + viewport
+	return x >= left && x < right && y >= subOverlayHeaderY && y <= bottom
+}
+
 // ensureSubPaneLayout sizes a sub-agent pane's viewport right before it is
 // shown (a pane that streamed while never being opened has no viewport yet).
 func (m *Model) ensureSubPaneLayout(pane *subAgentPane) {
-	w, h := m.paneVpSize()
+	w, h := m.subOverlayVpSize()
 	if pane.vp.Width == w && pane.vp.Height == h {
 		return
 	}
@@ -88,24 +138,59 @@ func (m *Model) closeFloatPanes() {
 	m.activeSub = ""
 }
 
-// renderFloatPane renders whichever floating pane is open as a self-contained
-// block of exact floatPaneWidth-wide rows, ready for overlayRight.
-func (m Model) renderFloatPane() (string, int) {
-	if m.fileView != nil {
-		return m.floatPaneBlock("▤ "+m.fileView.path, "esc 关闭", m.fileView.vp)
+// renderFileViewPane renders the open file viewer as a self-contained block
+// of exact floatPaneWidth-wide rows, ready for overlayRight.
+func (m Model) renderFileViewPane() (string, int) {
+	if m.fileView == nil {
+		return "", 0
 	}
-	if pane := m.activePane(); pane != nil {
-		state := "运行中"
-		if !pane.running {
-			state = "已完成"
-		}
-		title := "◈ 子任务"
-		if pane.agentType != "" {
-			title += " · " + pane.agentType
-		}
-		return m.floatPaneBlock(title+": "+pane.task, state, pane.vp)
+	return m.floatPaneBlock("▤ "+m.fileView.path, "esc 关闭", m.fileView.vp)
+}
+
+// renderSubOverlay renders the open sub-agent replay as a centered floating
+// block: a state-colored header bar (title left, run state and ✕ close chip
+// right) over a rounded box holding the replay viewport. Esc and a second
+// click on the card close it too.
+func (m Model) renderSubOverlay() string {
+	pane := m.activePane()
+	if pane == nil {
+		return ""
 	}
-	return "", 0
+	w := m.subOverlayWidth()
+	state, stateColor := "已完成", lipgloss.Color("250")
+	border := cAccent
+	switch {
+	case pane.running:
+		state, stateColor, border = "运行中", cWarn, cWarn
+	case pane.failed:
+		state, stateColor, border = "失败", cErr, cardBorderFail
+	}
+	title := "◈ 子任务"
+	if pane.agentType != "" {
+		title += " · " + pane.agentType
+	}
+	title += ": " + pane.task
+	right := lipgloss.NewStyle().Foreground(stateColor).Render(state) + "  " +
+		lipgloss.NewStyle().Foreground(cInk).Background(cErr).Bold(true).Render("✕") + " " +
+		lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Render("esc 关闭") + " "
+	inner := max(8, w-2) // header padding
+	title = truncateToWidth(title, max(8, inner-lipgloss.Width(right)))
+	if gap := inner - lipgloss.Width(title) - lipgloss.Width(right); gap > 0 {
+		title += strings.Repeat(" ", gap) // push the close chip to the right edge
+	}
+	header := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("15")).
+		Background(lipgloss.Color("62")).
+		Padding(0, 1).
+		Width(w).
+		Render(title + right)
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(border).
+		PaddingLeft(1).PaddingRight(1).
+		Width(w - 4).
+		Render(pane.vp.View())
+	return header + "\n" + box
 }
 
 // floatPaneBlock assembles a colored header bar and a bordered viewport into
@@ -153,6 +238,34 @@ func overlayRight(body, pane string, totalW, paneW int) string {
 			left += strings.Repeat(" ", pad)
 		}
 		out[i] = left + paneRows[i]
+	}
+	return strings.Join(out, "\n")
+}
+
+// overlayCentered composites pane over body at column paneX starting at row
+// rowOffset: each covered body row is cut to the left margin (ANSI-aware) and
+// the pane's row appended, so the box hovers above the conversation; body
+// rows above and below the pane stay untouched and keep the chat visible.
+func overlayCentered(body, pane string, totalW, paneW, paneX, rowOffset int) string {
+	paneX = max(0, paneX)
+	if paneX+paneW > totalW {
+		paneX = max(0, totalW-paneW)
+	}
+	cut := lipgloss.NewStyle().MaxWidth(paneX)
+	bodyRows := strings.Split(body, "\n")
+	paneRows := strings.Split(pane, "\n")
+	out := make([]string, len(bodyRows))
+	for i, row := range bodyRows {
+		j := i - rowOffset
+		if j < 0 || j >= len(paneRows) {
+			out[i] = row
+			continue
+		}
+		left := cut.Render(row)
+		if pad := paneX - lipgloss.Width(left); pad > 0 {
+			left += strings.Repeat(" ", pad)
+		}
+		out[i] = left + paneRows[j]
 	}
 	return strings.Join(out, "\n")
 }

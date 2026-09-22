@@ -640,7 +640,7 @@ func (m *Model) applySubAgentEvent(ev subAgentEvent) {
 	if pane.task == "" && ev.Task != "" {
 		pane.task = ev.Task // placeholder created by an early click
 	}
-	width := max(20, m.floatPaneWidth()-4)
+	width, _ := m.subOverlayVpSize()
 	pane.applyEvent(width, ev)
 	// A finished background run announces itself in the conversation: the
 	// dispatching turn may be long over, and the model only sees the report
@@ -672,7 +672,7 @@ func (m *Model) applySubAgentEvent(ev subAgentEvent) {
 // message, so only a lost event needs this net. Background runs outlive the
 // turn and keep streaming until their own done/error event arrives.
 func (m *Model) finishSubPanes() {
-	width := max(20, m.floatPaneWidth()-4)
+	width, _ := m.subOverlayVpSize()
 	for _, pane := range m.subPanes {
 		if pane.running && !pane.bg {
 			pane.finalize()
@@ -1214,9 +1214,12 @@ func (m Model) View() string {
 		Border(lipgloss.NormalBorder(), false, true, false, true).
 		BorderForeground(lipgloss.Color("62"))
 	body := bodyStyle.Render(m.viewport.View())
-	// Floating pane hovers over the right side: overlay instead of reflow.
-	if block, w := m.renderFloatPane(); block != "" {
+	// Floating panes hover over the conversation: the file viewer docks to
+	// the right, the sub-agent replay floats centered over the chat.
+	if block, w := m.renderFileViewPane(); block != "" {
 		body = overlayRight(body, block, m.width, w)
+	} else if block := m.renderSubOverlay(); block != "" {
+		body = overlayCentered(body, block, m.width, m.subOverlayWidth(), m.subOverlayX(), subOverlayVMargin)
 	}
 
 	completion := m.renderSlashCompletion()

@@ -14,11 +14,14 @@ import (
 // header row when collapsed (results hidden until clicked), and the header
 // plus a bordered content box when expanded:
 //
-//	⚡ run_shell git status ········· ✓ 1.2s ▸ 12 lines
+//	⚡ run_shell git status 1.2s ········· ✓ ▸ 12 lines
 //	╭──────────────────────────────────────────────╮
 //	│ $ git status                                  │
 //	│ ⎿ M README.md …                               │
 //	╰──────────────────────────────────────────────╯
+//
+// sub_agent cards additionally get a rounded frame around the header
+// (运行中橙 / 失败红 / 完成紫) so delegated runs stand out from plain rows.
 //
 // The first row (header) is the clickable expand/collapse target, so callers
 // registering mouse targets should map the card's first row.
@@ -127,13 +130,25 @@ func toolVerb(name string) string {
 }
 
 func (c toolCard) View() string {
-	header := c.headerRow(max(20, c.Width))
+	w := max(20, c.Width)
+	header := c.headerRow(w)
+	if border, boxed := c.subAgentBorder(); boxed {
+		// 方框占 4 列（左右边框+内边距），头部行按内宽重排，避免框内换行。
+		header = lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(border).
+			PaddingLeft(1).PaddingRight(1).
+			MaxWidth(c.Width).
+			Render(c.headerRow(max(20, w-4)))
+	}
 	if !c.Expanded {
 		return header
 	}
 	body := c.bodyLines(max(20, c.Width-6))
 	borderColor := cardBorderOK
-	if c.Failed {
+	if border, boxed := c.subAgentBorder(); boxed {
+		borderColor = border
+	} else if c.Failed {
 		borderColor = cardBorderFail
 	}
 	box := lipgloss.NewStyle().
@@ -143,6 +158,23 @@ func (c toolCard) View() string {
 		MaxWidth(c.Width).
 		Render(strings.Join(body, "\n"))
 	return header + "\n" + box
+}
+
+// subAgentBorder returns the frame color for a sub_agent card's header box:
+// running glows orange, failed red, finished purple. boxed is false for every
+// other tool, whose cards stay borderless when collapsed.
+func (c toolCard) subAgentBorder() (lipgloss.Color, bool) {
+	if c.Name != "sub_agent" {
+		return "", false
+	}
+	switch {
+	case c.Running:
+		return cWarn, true
+	case c.Failed:
+		return cardBorderFail, true
+	default:
+		return cAccent, true
+	}
 }
 
 // leftRegion builds the icon + verb + input-summary prefix of the header row.
@@ -171,18 +203,18 @@ func (c toolCard) headerSplitWidth() int {
 }
 
 // headerRow builds the always-visible borderless first row: icon name(summary)
-// ······ status duration chevron/line-hint.
+// duration ······ status chevron/line-hint. 执行时长跟在左侧摘要（消息）末尾，
+// 右对齐区只留状态与展开提示。
 func (c toolCard) headerRow(width int) string {
 	left := c.leftRegion()
+	if d := c.durationLabel(); d != "" {
+		left += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render(d)
+	}
 	right := ""
 	if c.Running {
-		// Live dispatch: elapsed replaces the final status; a hint marks the
-		// clickable live pane.
-		elapsed := ""
-		if c.Elapsed > 0 {
-			elapsed = " " + shortDuration(c.Elapsed.Round(time.Second).String())
-		}
-		right = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("⟳ 运行中"+elapsed) + " " +
+		// Live dispatch: a hint marks the clickable live pane (elapsed sits
+		// next to the summary on the left).
+		right = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("⟳ 运行中") + " " +
 			lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("⤢ 实时") + " "
 	} else if c.FileView {
 		if c.Expanded {
@@ -207,13 +239,23 @@ func (c toolCard) headerRow(width int) string {
 	if !c.Running {
 		right += statusStyle.Render(status)
 	}
-	if d := shortDuration(c.Duration); d != "" {
-		right += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render(d)
-	}
 	if c.Replay && !c.Running {
 		right += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("⤢ 回放")
 	}
 	return lipgloss.NewStyle().MaxWidth(c.Width).Render(joinHeaderRow(left, right, width))
+}
+
+// durationLabel is the execution time shown in the header: the live elapsed
+// while a sub-agent run is streaming, the persisted Duration once finished;
+// empty when unknown.
+func (c toolCard) durationLabel() string {
+	if c.Running {
+		if c.Elapsed > 0 {
+			return shortDuration(c.Elapsed.Round(time.Second).String())
+		}
+		return ""
+	}
+	return shortDuration(c.Duration)
 }
 
 // bodyLines builds the lines shown inside the expanded bordered box.

@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"tiny-code/internal/session"
 
@@ -65,6 +66,52 @@ func TestToolCardFailedStyleAndStatus(t *testing.T) {
 	card := toolCard{Name: "run_shell", Output: "boom", Failed: true, Width: 40}.View()
 	if !strings.Contains(card, "✕") {
 		t.Errorf("failed card should show ✕ status:\n%s", card)
+	}
+}
+
+// TestToolCardDurationSitsAtSummaryEnd verifies the header layout: the
+// execution duration belongs to the left summary ("消息末尾"), left of the
+// fill dots — not in the right-aligned status zone.
+func TestToolCardDurationSitsAtSummaryEnd(t *testing.T) {
+	card := toolCard{
+		Name: "run_shell", Input: `{"command":"git status"}`,
+		Output: "M README.md", Duration: "1.523s", Width: 60,
+	}.View()
+	dur := strings.Index(card, "1.5s")
+	dots := strings.Index(card, "···")
+	if dur < 0 || dots < 0 || dur > dots {
+		t.Fatalf("duration should sit left of the fill dots:\n%s", card)
+	}
+	running := toolCard{
+		Name: "sub_agent", Input: `{"task":"scan"}`,
+		Running: true, Elapsed: 5 * time.Second, Width: 60,
+	}.View()
+	if !strings.Contains(running, "⟳ 运行中") || !strings.Contains(running, "5s") {
+		t.Fatalf("running card should keep status and elapsed:\n%s", running)
+	}
+	if strings.Contains(running, "运行中 5s") {
+		t.Fatalf("elapsed should move left of the status:\n%s", running)
+	}
+}
+
+// TestSubAgentCardGetsFrame verifies sub_agent cards render inside a rounded
+// frame (collapsed too) while plain tool cards stay borderless.
+func TestSubAgentCardGetsFrame(t *testing.T) {
+	card := toolCard{Name: "sub_agent", Input: `{"task":"scan"}`, Output: "done", Width: 60}.View()
+	for _, want := range []string{"╭", "╰", "◈ 子任务", "scan"} {
+		if !strings.Contains(card, want) {
+			t.Fatalf("sub_agent card missing %q:\n%s", want, card)
+		}
+	}
+	if strings.Contains(card, "done") {
+		t.Fatalf("collapsed sub_agent card should hide output:\n%s", card)
+	}
+	running := toolCard{Name: "sub_agent", Input: `{"task":"scan"}`, Running: true, Width: 60}.View()
+	if !strings.Contains(running, "╭") || !strings.Contains(running, "⟳ 运行中") {
+		t.Fatalf("running sub_agent card should be framed too:\n%s", running)
+	}
+	if plain := (toolCard{Name: "grep", Input: `{"pattern":"x"}`, Output: "y", Width: 60}.View()); strings.Contains(plain, "╭") {
+		t.Fatalf("plain tool card should stay borderless:\n%s", plain)
 	}
 }
 

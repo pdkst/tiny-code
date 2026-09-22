@@ -136,6 +136,56 @@ func TestSubAgentToolLineClickOpensPane(t *testing.T) {
 	}
 }
 
+// TestSubAgentOverlayFloatsWithCloseChip verifies the replay opens as a
+// centered box floating over the conversation (not the old right dock): the
+// header carries the ✕ close chip, clicking the chip dismisses it, and
+// clicks inside the box leave it open.
+func TestSubAgentOverlayFloatsWithCloseChip(t *testing.T) {
+	model := newTestModel(t)
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"start","task":"scan"`)))
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"done"`)))
+	updated, _ := model.Update(toolMsg{call: agent.ToolCall{Name: "sub_agent", Input: `{"task":"scan"}`, Output: "report", SubAgentID: "sub-1"}})
+	model = updated.(Model)
+
+	content := model.renderLines()
+	row := -1
+	for i, l := range strings.Split(content, "\n") {
+		if strings.Contains(l, "子任务") {
+			row = i
+		}
+	}
+	if row < 0 {
+		t.Fatalf("sub_agent card not rendered:\n%s", content)
+	}
+	updated, _ = model.Update(mouseClickAt(2, row+1))
+	model = updated.(Model)
+	if model.activeSub != "sub-1" {
+		t.Fatalf("overlay should be open, activeSub=%q", model.activeSub)
+	}
+	view := model.View()
+	for _, want := range []string{"子任务: scan", "✕", "esc 关闭"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("overlay view missing %q:\n%s", want, view)
+		}
+	}
+	// A click inside the box must not close it (and must not fall through to
+	// the chat underneath).
+	updated, _ = model.Update(mouseClickAt(model.subOverlayX()+5, subOverlayHeaderY+3))
+	model = updated.(Model)
+	if model.activeSub != "sub-1" {
+		t.Fatalf("clicks inside the box must keep the overlay open, activeSub=%q", model.activeSub)
+	}
+	// The ✕ chip at the header's right edge closes it.
+	updated, _ = model.Update(mouseClickAt(model.subOverlayX()+model.subOverlayWidth()-2, subOverlayHeaderY))
+	model = updated.(Model)
+	if model.activeSub != "" {
+		t.Fatalf("close chip should dismiss the overlay, activeSub=%q", model.activeSub)
+	}
+	if strings.Contains(model.View(), "子任务: scan") {
+		t.Fatal("overlay should be gone from the view after closing")
+	}
+}
+
 // TestRunningSubAgentCardVisibleBeforeCompletion verifies the async dispatch
 // UX: the moment the start event arrives — long before the sub_agent tool call
 // returns — a live "运行中" card shows in the conversation and clicking it

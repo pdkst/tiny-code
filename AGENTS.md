@@ -45,7 +45,7 @@ internal/tui/keys.go       → 按键处理（普通键/输入历史/Enter/鼠�
 internal/tui/overlay.go    → 浮层（会话/模式/模型/Provider/agent/待写入/todo）按键与渲染
 internal/tui/complete.go   → 补全弹窗（slash 命令 + @文件 mention）
 internal/tui/render.go     → 共享会话渲染（主会话与 sub-agent 面板同一 renderConversation）
-internal/tui/card.go       → 工具/文件卡片，changes.go 工作区变更卡，float.go 右侧悬浮窗，linemode.go 无 TTY 行模式，theme.go 集中配色/状态栏/欢迎横幅
+internal/tui/card.go       → 工具/文件卡片，changes.go 工作区变更卡，float.go 悬浮窗（文件右侧、sub-agent 居中），linemode.go 无 TTY 行模式，theme.go 集中配色/状态栏/欢迎横幅
 internal/agent/agent.go    → LLM agent 编排（@mention 展开、/compact 用的 Compact、subagent 类型解析）
 internal/llm/              → provider 客户端（anthropic.go, openai.go，均解析流式 usage 供 /cost /context）
 internal/tools/            → file, shell, subAgent, skill, MCP 适配工具 + 注册表（With/Without 白名单裁剪）
@@ -67,10 +67,10 @@ pkg/types/version.go       → 版本号
 - **补全**：一个弹窗两种 flavor（complete.go completionKind）——`/` 前缀走 slash registry，`@词`（非 @read 等工具词）走工作区文件补全（5s 缓存 walk，Tab/↑↓ 选择）；发送时 agent.Run 把 `@路径` 展开为带文件内容的引用块（≤8 个、每个 ≤400 行/16KB，相对路径按 workspace 解析）
 - **交互**：忙碌时 Enter 入消息队列（doneMsg 后逐条自动发送，errMsg/中断只提示不触发）；空输入 ↑/↓ 翻输入历史（有内容时滚动视口）；双击 Esc 清空输入；Ctrl+L 重绘；Ctrl+T 打开任务清单浮层（状态栏同步显示 ☑ n/m 徽章，数据来自 tools.TodoStore，tui.Run 注入）
 - **思考显示**：zcode 风格——思考块默认展开、内容直接可读，标题「思考 · 持续了 N 秒」（时长记在 assistant 行的 Duration，重载会话仍在）；点击标题或空输入按 Enter 折叠；回答开始不自动折叠（推理型模型的叙述多在 reasoning 里）
-- **会话卡片**：工具卡用中文动词标签（终端/读取/写入/编辑/搜索/子任务…，未知工具如 mcp__* 保留原名），文件卡显示 ±diffstat 并按点击区域分流（文件名区开悬浮窗、其余原地展开）；sub_agent 卡摘要带 `类型 · 任务`；回合结束追加「工作区变更」汇总卡（`changes` 行，LinesToMessages 跳过、不入 LLM 上下文）
-- **悬浮窗**：`read_file`/`write_file`/`edit_file` 卡片显示文件名 + 行数或 ±增删，仍可原地展开/收起；点击卡片左侧文件名区在右侧打开悬浮窗看内容/差异，点击其余区域（及展开后的正文行）切换原地展开；sub-agent 回放同样为悬浮窗（标题带 subagent 类型），两者互斥，Esc 或再点一次关闭；窗体逐行覆盖合成（float.go overlayRight），主 viewport 始终全宽、开关不重排不滚动
+- **会话卡片**：工具卡用中文动词标签（终端/读取/写入/编辑/搜索/子任务…，未知工具如 mcp__* 保留原名），文件卡显示 ±diffstat 并按点击区域分流（文件名区开悬浮窗、其余原地展开）；执行时长跟在左侧摘要末尾（不再放进右侧对齐区，右区只留状态 ✓/✕ 与展开提示），sub_agent 卡摘要带 `类型 · 任务` 并外加圆角方框突出（运行中橙/失败红/完成紫）；回合结束追加「工作区变更」汇总卡（`changes` 行，LinesToMessages 跳过、不入 LLM 上下文）
+- **悬浮窗**：`read_file`/`write_file`/`edit_file` 卡片显示文件名 + 行数或 ±增删，仍可原地展开/收起；点击卡片左侧文件名区在右侧打开悬浮窗看内容/差异，点击其余区域（及展开后的正文行）切换原地展开；sub-agent 回放改为**居中悬浮方框**盖在对话上方（宽约 4/5 终端、上下各留一行对话，标题带 subagent 类型与运行状态，右上角 ✕ 或 Esc 关闭，再点一次卡片同样关闭，框内点击/滚轮作用于回放、框外对话照常可点），与文件悬浮窗互斥；文件窗走 overlayRight 右侧合成、sub 窗走 overlayCentered 居中合成（float.go），主 viewport 始终全宽、开关不重排不滚动
 - **Agent 人设与类型池**：`/agent` 打开选择浮层（或 `/agent <name>` 直接切换，选择随 config.json 持久化），同一池子兼任 sub_agent 的 `subagent_type`；定义三来源合并（同名后者覆盖）：`~/.tinycode/agents.json`（存量）→ `~/.tinycode/agents/*.md` → `<项目>/.tinycode/agents/*.md`（md 格式：frontmatter description/tools/model + 正文=系统提示，name 取文件名，Source 标注 builtin/user/project）；配置每轮重读，改动即时生效
-- **后台子任务**：`sub_agent` 默认异步派发（`run_in_background=false` 才阻塞等待），立即返回任务 id，主流程继续、可并发派发多个；`subagent_type` 按类型池选执行者（prompt/tools 白名单/model 覆盖；白名单仍强制剔除 sub_agent/task_output/写工具）；报告经 `task_output` 收取（缺省等待唯一运行中任务，timeout_sec 分段等待，最长 120s）；派发瞬间主对话即出现「⟳ 运行中」卡片（完成后换正式工具卡），点击在右侧悬浮窗实时观看流程，回合结束后台任务继续流式更新、完成时追加提示行；后台运行独立于派发时的工具超时（自带 10 分钟上限），Esc 中断主流程会一并取消（agent.go StartBackground 绑定、tools/subagent.go 任务注册表）
+- **后台子任务**：`sub_agent` 默认异步派发（`run_in_background=false` 才阻塞等待），立即返回任务 id，主流程继续、可并发派发多个；`subagent_type` 按类型池选执行者（prompt/tools 白名单/model 覆盖；白名单仍强制剔除 sub_agent/task_output/写工具）；报告经 `task_output` 收取（缺省等待唯一运行中任务，timeout_sec 分段等待，最长 120s）；派发瞬间主对话即出现「⟳ 运行中」卡片（完成后换正式工具卡），点击打开居中悬浮方框实时观看流程，回合结束后台任务继续流式更新、完成时追加提示行；后台运行独立于派发时的工具超时（自带 10 分钟上限），Esc 中断主流程会一并取消（agent.go StartBackground 绑定、tools/subagent.go 任务注册表）
 - **用量统计**：llm 各 provider 解析流式 usage（anthropic message_start/message_delta；openai 终帧 chunk.usage）→ agent 累计到 session.State（UsageIn/UsageOut/Requests，内存级不持久化）；`/cost`（别名 /usage）`/context` `/status` 经 slash.SetRuntimeInfoProvider 读取展示
 - **AGENTS.md**：`<项目根>/AGENTS.md`（项目级）+ `~/.tinycode/AGENTS.md`（用户全局）每轮注入系统提示，改动即时生效；`/init` 让模型分析代码库生成/改进项目级文件（需 write 模式），`/memory` 查看、`/memory open` 用 $EDITOR 编辑
 - **会话压缩**：`/compact` 用 agent.Compact 把整段历史总结成一条 user 摘要消息（无工具调用）；显示层记为 `compact` 类型行，重新加载会话时 LinesToMessages 会还原为摘要

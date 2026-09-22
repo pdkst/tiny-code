@@ -328,9 +328,10 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 // --- mouse handling ---
 
 // handleMouse routes mouse input: wheel scrolls the pane under the cursor
-// (main chat or floating pane), and clicks toggle collapsible blocks —
-// thinking, tool output, a sub_agent line which opens/closes its floating
-// replay pane, or a file tool card which opens/closes the floating file
+// (main chat, the centered sub-agent overlay or the right-docked file
+// viewer), and clicks toggle collapsible blocks — thinking, tool output, a
+// sub_agent line which opens/closes its floating replay box over the
+// conversation, or a file tool card which opens/closes the floating file
 // viewer.
 func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if !m.mouseEnabled {
@@ -340,10 +341,10 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if msg.Action == tea.MouseActionPress {
 		switch msg.Button {
 		case tea.MouseButtonWheelUp:
-			m.scrollAt(msg.X, -3)
+			m.scrollAt(msg.X, msg.Y, -3)
 			return m, nil
 		case tea.MouseButtonWheelDown:
-			m.scrollAt(msg.X, 3)
+			m.scrollAt(msg.X, msg.Y, 3)
 			return m, nil
 		}
 	}
@@ -353,15 +354,24 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if m.overlay != overlayNone {
 		return m, nil
 	}
-	// Clicks right of the main viewport belong to the floating pane. The file
-	// viewer has no inner toggles (its rows are plain content), so clicks are
-	// only meaningful in a sub-agent replay pane.
-	if m.floatOpen() && msg.X >= m.width-m.floatPaneWidth() {
-		pane := m.activePane()
-		if pane == nil {
+	// Clicks in the right-docked file viewer zone belong to the viewer. It
+	// has no inner toggles (its rows are plain content), so they are simply
+	// swallowed.
+	if m.fileView != nil && msg.X >= m.width-m.floatPaneWidth() {
+		return m, nil
+	}
+	// Clicks on the floating sub-agent overlay go to the pane: the ✕ chip at
+	// the header's right edge closes it, inner rows toggle their targets, and
+	// clicks on the chat margins around the box keep working on the visible
+	// conversation underneath.
+	if pane := m.activePane(); pane != nil && m.pointInSubOverlay(msg.X, msg.Y) {
+		if msg.Y == subOverlayHeaderY {
+			if msg.X >= m.subOverlayX()+m.subOverlayWidth()-subOverlayCloseZone {
+				m.activeSub = ""
+			}
 			return m, nil
 		}
-		vr := msg.Y - 2 // status bar + pane header
+		vr := msg.Y - subOverlayHeaderY - 2 // header bar + top box border
 		if vr < 0 || vr >= pane.vp.Height {
 			return m, nil
 		}
@@ -419,24 +429,22 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// scrollAt scrolls the main viewport or the floating pane depending on which
-// half of the terminal the wheel event landed in.
-func (m *Model) scrollAt(x, lines int) {
-	if m.floatOpen() && x >= m.width-m.floatPaneWidth() {
-		if fv := m.fileView; fv != nil {
-			if lines < 0 {
-				fv.vp.LineUp(-lines)
-			} else {
-				fv.vp.LineDown(lines)
-			}
-			return
+// scrollAt scrolls the main viewport, the centered sub-agent overlay or the
+// right-docked file viewer depending on where the wheel event landed.
+func (m *Model) scrollAt(x, y, lines int) {
+	if m.fileView != nil && x >= m.width-m.floatPaneWidth() {
+		if lines < 0 {
+			m.fileView.vp.LineUp(-lines)
+		} else {
+			m.fileView.vp.LineDown(lines)
 		}
-		if pane := m.activePane(); pane != nil {
-			if lines < 0 {
-				pane.vp.LineUp(-lines)
-			} else {
-				pane.vp.LineDown(lines)
-			}
+		return
+	}
+	if pane := m.activePane(); pane != nil && m.pointInSubOverlay(x, y) {
+		if lines < 0 {
+			pane.vp.LineUp(-lines)
+		} else {
+			pane.vp.LineDown(lines)
 		}
 		return
 	}

@@ -21,6 +21,27 @@ func TestOverlayRightReplacesCoveredColumns(t *testing.T) {
 	}
 }
 
+func TestOverlayCenteredPlacesPaneAtOffset(t *testing.T) {
+	body := "0123456789\nabcdefghij\nklmnopqrst\nqrstuvwxyz"
+	pane := "ABCD\nEFGH"
+	got := overlayCentered(body, pane, 10, 4, 3, 1)
+	want := []string{
+		"0123456789", // 顶部留出的对话行不动
+		"abcABCD",    // 覆盖行：左余量 + 悬浮框行
+		"klmEFGH",
+		"qrstuvwxyz", // 底部留出的对话行不动
+	}
+	rows := strings.Split(got, "\n")
+	if len(rows) != len(want) {
+		t.Fatalf("expected %d rows, got %d:\n%q", len(want), len(rows), got)
+	}
+	for i := range want {
+		if rows[i] != want[i] {
+			t.Fatalf("row %d = %q, want %q", i, rows[i], want[i])
+		}
+	}
+}
+
 func TestOverlayRightKeepsStyledRowsVisible(t *testing.T) {
 	styledRow := lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("error line here")
 	body := styledRow + "\n" + "plain row"
