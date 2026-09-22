@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	"tiny-code/internal/config"
-	"tiny-code/internal/logger"
+	"litecode/internal/config"
+	"litecode/internal/logger"
 )
 
 func testLogger(t *testing.T) *logger.Logger {

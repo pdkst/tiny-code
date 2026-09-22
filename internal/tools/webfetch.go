@@ -39,7 +39,7 @@ func (t *WebFetchTool) Execute(ctx context.Context, input map[string]string) (To
 	if err != nil {
 		return ToolResult{Output: err.Error(), Failed: true}, nil
 	}
-	req.Header.Set("User-Agent", "tiny-code/1.0")
+	req.Header.Set("User-Agent", "litecode/1.0")
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {

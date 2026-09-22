@@ -7,9 +7,9 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"tiny-code/internal/safety"
-	"tiny-code/internal/session"
-	"tiny-code/internal/slash"
+	"litecode/internal/safety"
+	"litecode/internal/session"
+	"litecode/internal/slash"
 )
 
 // --- normal key handling (no overlay active) ---
@@ -105,9 +105,23 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// user's next keystrokes in one message ("[<64;102;20Mhello"), so the
 	// remnant is stripped as a prefix and only the remainder is typed.
 	if msg.Type == tea.KeyRunes {
+		// A read split landing right after "ESC[" is worse: bubbletea never
+		// waits for an incomplete CSI on a short read, so it emits Alt+[ and
+		// delivers the body ("<65;73;13M...") as plain runes afterwards.
+		// Swallow that marker and treat the follow-ups as continuation junk.
+		if m.mouseEnabled && msg.Alt && len(msg.Runes) == 1 && msg.Runes[0] == '[' {
+			m.mouseJunkActive = true
+			m.mouseJunkAt = time.Now()
+			return m, nil
+		}
+		// The continuation state expires quickly: it only bridges chunks of
+		// one split sequence, which arrive within milliseconds, and a stale
+		// state must not eat user typing that merely looks like a fragment.
+		mid := m.mouseJunkActive && time.Since(m.mouseJunkAt) < mouseJunkWindow
 		s := string(msg.Runes)
-		if rest, matched, terminated := stripMouseRemnant(s, m.mouseJunkActive); matched {
+		if rest, matched, terminated := stripMouseRemnant(s, mid); matched {
 			m.mouseJunkActive = !terminated
+			m.mouseJunkAt = time.Now()
 			if rest == "" {
 				return m, nil
 			}
@@ -122,22 +136,96 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// stripMouseRemnant removes a leading SGR mouse-report body from s. Such a
-// remnant is what's left of "ESC[<b;x;yM" when the ESC is parsed as a separate
-// Esc key: "[<b;x;y" prefix (midSequence=false) or a bare continuation
-// "b;x;y" (midSequence=true, from a previous incomplete chunk). It returns
-// the remaining text after the remnant, whether s started like one, and
-// whether the terminating M/m was seen (false means more chunks may follow).
+// mouseJunkWindow bounds how long mouseJunkActive may bridge chunks of one
+// split mouse sequence. Continuations arrive within milliseconds; past that,
+// the stream was cut for good and state must expire.
+const mouseJunkWindow = 500 * time.Millisecond
+
+// stripMouseRemnant removes leading SGR mouse-report bodies from s. A body is
+// what's left of "ESC[<b;x;yM" when the ESC is parsed as a separate Esc key:
+// a "[<b;x;y" prefix (midSequence=false) or a bare continuation "b;x;y"
+// (midSequence=true, from a previous incomplete chunk). Wheel events batch
+// readily over relay terminals, so one read can carry several reports glued
+// together ("[<b;x;yM[<b;x;yM...") — keep consuming while another report (or
+// an unterminated tail) follows. It returns the remaining text, whether s
+// started with a report, and whether the last report was terminated by M/m
+// (false means an incomplete tail was swallowed and more chunks may follow).
 func stripMouseRemnant(s string, midSequence bool) (rest string, matched bool, terminated bool) {
+	if rest, matched, terminated = stripOneMouse(s, midSequence); !matched {
+		return s, false, false
+	}
+	for terminated {
+		var more, last bool
+		if rest, more, last = stripOneMouse(rest, false); !more {
+			break
+		}
+		terminated = last
+	}
+	return rest, matched, terminated
+}
+
+// headlessMouseRemnant reports whether body starts with the strict SGR mouse
+// payload "b;x;y" followed by its M/m terminator. Headless remnants are only
+// trusted with this exact shape: "<memory" and "<12;34" must keep typing.
+func headlessMouseRemnant(body string) bool {
+	fields, i := 0, 0
+	for {
+		start := i
+		for i < len(body) && body[i] >= '0' && body[i] <= '9' {
+			i++
+		}
+		if i == start {
+			return false
+		}
+		fields++
+		if i >= len(body) {
+			return false
+		}
+		if body[i] == ';' {
+			i++
+			continue
+		}
+		return fields == 3 && (body[i] == 'M' || body[i] == 'm')
+	}
+}
+
+// stripOneMouse consumes at most one mouse-report body from the front of s,
+// returning what follows it.
+func stripOneMouse(s string, midSequence bool) (rest string, matched bool, terminated bool) {
 	body := s
 	if !midSequence {
-		if len(s) < 3 || !strings.HasPrefix(s, "[<") {
+		switch {
+		case strings.HasPrefix(s, "[<"):
+			body = s[2:]
+		case strings.HasPrefix(s, "<"):
+			// A bare "<b;x;y" remnant: the "[<" marker itself got split off
+			// (observed from bubbletea traces). It can also be user text like
+			// "<memory" or "<12;34", so only the strict SGR shape — three
+			// numeric fields terminated by M/m within this message — is
+			// treated as a remnant.
+			body = s[1:]
+			if !headlessMouseRemnant(body) {
+				return s, false, false
+			}
+		default:
 			return s, false, false
 		}
-		body = s[2:]
-	}
-	if body == "" {
-		return s, false, false
+		if body == "" {
+			return s, false, false
+		}
+	} else {
+		// A continuation chunk may re-carry the sequence head when the read
+		// split right after "ESC[" or "ESC[<"; skip it before scanning.
+		switch {
+		case strings.HasPrefix(body, "[<"):
+			body = body[2:]
+		case strings.HasPrefix(body, "<"):
+			body = body[1:]
+		}
+		if body == "" {
+			// Head-only chunk: swallow and keep waiting for the body.
+			return "", true, false
+		}
 	}
 	for i, r := range body {
 		if r == 'M' || r == 'm' {

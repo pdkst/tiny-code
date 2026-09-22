@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"tiny-code/internal/skill"
+	"litecode/internal/skill"
 )
 
 // SkillTool loads a discovered skill's full instructions into the model's

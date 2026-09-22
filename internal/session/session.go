@@ -50,7 +50,7 @@ type Manager struct {
 
 // NewManager creates a session manager at the given root directory.
 func NewManager(root string) *Manager {
-	return &Manager{root: filepath.Join(root, ".tinycode", "history")}
+	return &Manager{root: filepath.Join(root, ".litecode", "history")}
 }
 
 // Current returns the current active session.
@@ -470,7 +470,7 @@ type ToolResultRecord struct {
 // result blocks, and system/slash notes as quoted lines.
 func ExportMarkdown(lines []Line) string {
 	var b strings.Builder
-	b.WriteString("# tiny-code 会话导出\n\n")
+	b.WriteString("# litecode 会话导出\n\n")
 	for _, line := range lines {
 		switch line.Type {
 		case "user":
@@ -652,7 +652,7 @@ func (st *Store) Save(state *State) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Join(st.root, ".tinycode", "state"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(st.root, ".litecode", "state"), 0o755); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
 
@@ -662,8 +662,8 @@ func (st *Store) Save(state *State) error {
 	}
 
 	timestamp := time.Now().Format("20060102-150405")
-	snapshotPath := filepath.Join(st.root, ".tinycode", "state", timestamp+".json")
-	latestPath := filepath.Join(st.root, ".tinycode", "state", "latest.json")
+	snapshotPath := filepath.Join(st.root, ".litecode", "state", timestamp+".json")
+	latestPath := filepath.Join(st.root, ".litecode", "state", "latest.json")
 	if err := os.WriteFile(snapshotPath, append(data, '\n'), 0o644); err != nil {
 		return fmt.Errorf("write snapshot: %w", err)
 	}

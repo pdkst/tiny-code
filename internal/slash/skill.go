@@ -49,7 +49,7 @@ func (c *SkillCommand) Handle(input string) Result {
 
 func formatSkillList(skills []SkillEntry) string {
 	if len(skills) == 0 {
-		return "no skills found — add SKILL.md under .tinycode/skills/<name>/ (project) or ~/.tinycode/skills/<name>/ (user)"
+		return "no skills found — add SKILL.md under .litecode/skills/<name>/ (project) or ~/.litecode/skills/<name>/ (user)"
 	}
 	lines := make([]string, 0, len(skills)+1)
 	lines = append(lines, "skills:")

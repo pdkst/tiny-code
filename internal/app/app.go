@@ -7,17 +7,17 @@ import (
 	"path/filepath"
 	"strings"
 
-	"tiny-code/internal/agent"
-	"tiny-code/internal/agentsmd"
-	"tiny-code/internal/config"
-	"tiny-code/internal/llm"
-	"tiny-code/internal/logger"
-	"tiny-code/internal/mcp"
-	"tiny-code/internal/safety"
-	"tiny-code/internal/session"
-	"tiny-code/internal/skill"
-	"tiny-code/internal/slash"
-	"tiny-code/internal/tools"
+	"litecode/internal/agent"
+	"litecode/internal/agentsmd"
+	"litecode/internal/config"
+	"litecode/internal/llm"
+	"litecode/internal/logger"
+	"litecode/internal/mcp"
+	"litecode/internal/safety"
+	"litecode/internal/session"
+	"litecode/internal/skill"
+	"litecode/internal/slash"
+	"litecode/internal/tools"
 )
 
 type Runtime struct {
@@ -81,7 +81,7 @@ func Bootstrap(ctx context.Context, configPath string, overrides config.Override
 	syncMCPTools(registry, mcpManager)
 	wireSlashProviders(cfg, mcpManager, registry, skills)
 	slash.SetWorkspaceProvider(func() string { return cfg.Workspace.Root })
-	// 自定义提示词命令（.tinycode/commands/*.md，项目覆盖用户），启动扫描。
+	// 自定义提示词命令（.litecode/commands/*.md，项目覆盖用户），启动扫描。
 	slash.LoadCustomCommands(cfg.Workspace.Root)
 	slash.SetTodosProvider(func() []slash.TodoEntry {
 		entries := make([]slash.TodoEntry, 0)
@@ -296,10 +296,10 @@ func agentTypesSection(defs []config.AgentDef) string {
 
 func ensureRuntimeDirs(root string) error {
 	dirs := []string{
-		filepath.Join(root, ".tinycode", "history"),
-		filepath.Join(root, ".tinycode", "logs"),
-		filepath.Join(root, ".tinycode", "cache"),
-		filepath.Join(root, ".tinycode", "state"),
+		filepath.Join(root, ".litecode", "history"),
+		filepath.Join(root, ".litecode", "logs"),
+		filepath.Join(root, ".litecode", "cache"),
+		filepath.Join(root, ".litecode", "state"),
 	}
 	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0o755); err != nil {

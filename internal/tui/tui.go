@@ -18,12 +18,12 @@ import (
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
 
-	"tiny-code/internal/agent"
-	"tiny-code/internal/config"
-	"tiny-code/internal/safety"
-	"tiny-code/internal/session"
-	"tiny-code/internal/slash"
-	"tiny-code/internal/tools"
+	"litecode/internal/agent"
+	"litecode/internal/config"
+	"litecode/internal/safety"
+	"litecode/internal/session"
+	"litecode/internal/slash"
+	"litecode/internal/tools"
 )
 
 const (
@@ -169,6 +169,11 @@ type Model struct {
 	// mouseJunkActive tracks an SGR mouse report whose ESC was parsed
 	// separately, so its remaining chunks can be swallowed before typing.
 	mouseJunkActive bool
+	// mouseJunkAt stamps when mouseJunkActive was set: the state only
+	// bridges chunks of one split sequence (they arrive within
+	// milliseconds), so an expired state must not eat later user typing
+	// that merely looks like a sequence fragment.
+	mouseJunkAt time.Time
 	// mouseEnabled reports whether the TUI captures mouse events. Turning it
 	// off (/mouse) releases the terminal's native select/copy.
 	mouseEnabled bool
@@ -1235,7 +1240,7 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 	m.closeSlashCompletion()
 	m.input.SetValue("")
 	if m.cfg.APIKey() == "" {
-		m.appendLine(session.Line{Type: "error", Content: "api_key not configured - set it in ~/.tinycode/keys.json or env TINY_CODE_API_KEY"})
+		m.appendLine(session.Line{Type: "error", Content: "api_key not configured - set it in ~/.litecode/keys.json or env LITECODE_API_KEY"})
 		return m, nil
 	}
 	m.busy = true
@@ -1271,7 +1276,7 @@ func (m Model) startCompact(value string, result slash.Result) (tea.Model, tea.C
 	m.closeSlashCompletion()
 	m.input.SetValue("")
 	if m.cfg.APIKey() == "" {
-		m.appendLine(session.Line{Type: "error", Content: "api_key not configured - set it in ~/.tinycode/keys.json or env TINY_CODE_API_KEY"})
+		m.appendLine(session.Line{Type: "error", Content: "api_key not configured - set it in ~/.litecode/keys.json or env LITECODE_API_KEY"})
 		return m, nil
 	}
 	if len(m.state.Messages) == 0 {

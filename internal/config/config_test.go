@@ -9,8 +9,8 @@ import (
 )
 
 func TestLoadWritesDefaultAndAppliesOverrides(t *testing.T) {
-	t.Setenv("TINY_CODE_MODEL", "env-model")
-	t.Setenv("TINY_CODE_API_KEY", "test-key")
+	t.Setenv("LITECODE_MODEL", "env-model")
+	t.Setenv("LITECODE_API_KEY", "test-key")
 	root := t.TempDir()
 	configPath := filepath.Join(root, "configs", "config.json")
 
@@ -85,7 +85,7 @@ func TestSaveModelsToDisk(t *testing.T) {
 		t.Fatalf("SaveModelsToDisk returned error: %v", err)
 	}
 	homeDir, _ := os.UserHomeDir()
-	path := filepath.Join(homeDir, ".tinycode", "models.json")
+	path := filepath.Join(homeDir, ".litecode", "models.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read saved models: %v", err)
@@ -315,7 +315,7 @@ func TestLoadMCPMergesUserAndProject(t *testing.T) {
 	if err := os.WriteFile(userPath, []byte(userData), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	projectDir := filepath.Join(root, "project", ".tinycode")
+	projectDir := filepath.Join(root, "project", ".litecode")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

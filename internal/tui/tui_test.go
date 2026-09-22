@@ -12,11 +12,11 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"tiny-code/internal/agent"
-	"tiny-code/internal/config"
-	"tiny-code/internal/session"
-	"tiny-code/internal/slash"
-	"tiny-code/internal/tools"
+	"litecode/internal/agent"
+	"litecode/internal/config"
+	"litecode/internal/session"
+	"litecode/internal/slash"
+	"litecode/internal/tools"
 )
 
 type stubRunner struct{}

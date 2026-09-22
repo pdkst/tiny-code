@@ -49,7 +49,7 @@ func NewClient(name string, transport Transport, timeoutSeconds int) (*Client, e
 	var result InitializeResult
 	if err := c.call(ctx, "initialize", InitializeParams{
 		ProtocolVersion: ProtocolVersion,
-		ClientInfo:      ServerInfo{Name: "tiny-code", Version: "1.0"},
+		ClientInfo:      ServerInfo{Name: "litecode", Version: "1.0"},
 	}, &result); err != nil {
 		_ = transport.Close()
 		return nil, fmt.Errorf("mcp server %q: initialize: %w", name, err)

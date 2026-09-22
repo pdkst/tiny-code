@@ -7,8 +7,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"tiny-code/internal/agent"
-	"tiny-code/internal/session"
+	"litecode/internal/agent"
+	"litecode/internal/session"
 )
 
 func TestOverlayRightReplacesCoveredColumns(t *testing.T) {

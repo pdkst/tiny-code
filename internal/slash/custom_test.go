@@ -20,11 +20,11 @@ func TestLoadCustomCommandsAndArguments(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(filepath.Join(workspace, ".tinycode", "commands", "zzexplain.md"),
+	write(filepath.Join(workspace, ".litecode", "commands", "zzexplain.md"),
 		"---\ndescription: 解释指定代码\n---\n请解释以下代码：$ARGUMENTS")
-	write(filepath.Join(home, ".tinycode", "commands", "zzexplain.md"),
+	write(filepath.Join(home, ".litecode", "commands", "zzexplain.md"),
 		"---\ndescription: user version\n---\nuser template")
-	write(filepath.Join(home, ".tinycode", "commands", "zzgreet.md"), "你好 $ARGUMENTS")
+	write(filepath.Join(home, ".litecode", "commands", "zzgreet.md"), "你好 $ARGUMENTS")
 
 	if n := LoadCustomCommands(workspace); n < 2 {
 		t.Fatalf("expected at least 2 custom commands, got %d", n)

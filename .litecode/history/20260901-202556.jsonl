@@ -1,0 +1,5 @@
+{"type":"session_meta","content":"用一句话解释goroutine","thinking":"","tool_name":"plan","tool_input":"","tool_output":"glm-5.3-flash","duration":"","failed":false,"timestamp":"2026-09-01T20:25:56.5914+08:00"}
+{"type":"user","content":"用一句话解释goroutine","thinking":"","tool_name":"","tool_input":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-09-01T20:26:00.019954+08:00"}
+{"type":"assistant","content":"Goroutine 是 Go 语言中由运行时调度的轻量级并发执行单元，启动成本极低（初始栈仅约 2KB），可通过 `go` 关键字轻松创建成千上万个并发任务。","thinking":"The user is asking in Chinese to explain \"goroutine\" in one sentence. This is a simple conceptual question, no tools needed.","tool_name":"","tool_input":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-09-01T20:26:06.881072+08:00"}
+{"type":"slash","content":"/exit","thinking":"","tool_name":"","tool_input":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-09-01T20:26:25.028354+08:00"}
+{"type":"slash","content":"bye","thinking":"","tool_name":"","tool_input":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-09-01T20:26:25.029712+08:00"}

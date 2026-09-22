@@ -9,12 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 
-	"tiny-code/internal/agent"
-	"tiny-code/internal/config"
-	"tiny-code/internal/safety"
-	"tiny-code/internal/session"
-	"tiny-code/internal/slash"
-	"tiny-code/internal/tools"
+	"litecode/internal/agent"
+	"litecode/internal/config"
+	"litecode/internal/safety"
+	"litecode/internal/session"
+	"litecode/internal/slash"
+	"litecode/internal/tools"
 )
 
 // lineMode carries the shared state of the pipe/line runner so the initial
@@ -75,9 +75,9 @@ func (lm *lineMode) continueLoop() *tools.PendingWrite {
 
 func RunLineMode(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config, input *os.File, output *os.File) error {
 	scanner := bufio.NewScanner(input)
-	fmt.Fprintf(output, "tiny-code line mode (model=%s mode=%s)\n", state.Model, state.Mode)
+	fmt.Fprintf(output, "litecode line mode (model=%s mode=%s)\n", state.Model, state.Mode)
 	if cfg.APIKey() == "" {
-		fmt.Fprintln(output, "warning: api_key not configured — set it in ~/.tinycode/keys.json or env TINY_CODE_API_KEY")
+		fmt.Fprintln(output, "warning: api_key not configured — set it in ~/.litecode/keys.json or env LITECODE_API_KEY")
 	}
 	lm := &lineMode{ctx: ctx, runner: runner, state: state, manager: manager, applier: applier, out: output}
 	var pending *tools.PendingWrite

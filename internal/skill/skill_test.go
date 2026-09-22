@@ -75,7 +75,7 @@ func TestDiscoverProjectShadowsUser(t *testing.T) {
 	// user dir is redirectable via HOME.
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	writeSkill(t, filepath.Join(home, ".tinycode", "skills"), "beta", "---\nname: beta\ndescription: user beta\n---\nuser body\n")
+	writeSkill(t, filepath.Join(home, ".litecode", "skills"), "beta", "---\nname: beta\ndescription: user beta\n---\nuser body\n")
 	writeSkill(t, projectDir, "alpha", "---\nname: alpha\ndescription: project alpha wins\n---\nproject body\n")
 
 	skills = Discover(root)

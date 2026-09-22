@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"tiny-code/internal/safety"
+	"litecode/internal/safety"
 )
 
 func TestPreviewAndApplyWrite(t *testing.T) {
@@ -44,14 +44,14 @@ func TestPreviewEditBuildsUpdatedContent(t *testing.T) {
 	if err := tool.ApplyWrite(path, "hello world\n"); err != nil {
 		t.Fatalf("seed write failed: %v", err)
 	}
-	preview, updated, err := tool.PreviewEdit(path, "world", "tiny-code", false)
+	preview, updated, err := tool.PreviewEdit(path, "world", "litecode", false)
 	if err != nil {
 		t.Fatalf("PreviewEdit returned error: %v", err)
 	}
-	if !strings.Contains(preview.Diff, "+1 hello tiny-code") {
+	if !strings.Contains(preview.Diff, "+1 hello litecode") {
 		t.Fatalf("expected diff to contain replacement with line number, got %q", preview.Diff)
 	}
-	if updated != "hello tiny-code\n" {
+	if updated != "hello litecode\n" {
 		t.Fatalf("unexpected updated content %q", updated)
 	}
 }

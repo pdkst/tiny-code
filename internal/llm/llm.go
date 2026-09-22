@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"tiny-code/internal/config"
+	"litecode/internal/config"
 )
 
 // ToolDef is the provider-agnostic tool definition for LLM API requests.

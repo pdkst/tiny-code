@@ -9,8 +9,8 @@
 //	---
 //	Instructions for the model...
 //
-// Skills are discovered from the project (<workspace>/.tinycode/skills) and
-// the user home (~/.tinycode/skills); project skills shadow user skills with
+// Skills are discovered from the project (<workspace>/.litecode/skills) and
+// the user home (~/.litecode/skills); project skills shadow user skills with
 // the same name.
 package skill
 
@@ -34,16 +34,16 @@ type Skill struct {
 
 // ProjectDir returns the workspace-level skills directory.
 func ProjectDir(workspaceRoot string) string {
-	return filepath.Join(workspaceRoot, ".tinycode", "skills")
+	return filepath.Join(workspaceRoot, ".litecode", "skills")
 }
 
-// UserDir returns the home-level skills directory (~/.tinycode/skills).
+// UserDir returns the home-level skills directory (~/.litecode/skills).
 func UserDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".tinycode", "skills")
+	return filepath.Join(home, ".litecode", "skills")
 }
 
 // Discover scans project and user skill directories. Project skills win on

@@ -7,8 +7,8 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
-	"tiny-code/internal/agent"
-	"tiny-code/internal/tools"
+	"litecode/internal/agent"
+	"litecode/internal/tools"
 )
 
 // Workspace change tracking: file mutations observed through the file tools

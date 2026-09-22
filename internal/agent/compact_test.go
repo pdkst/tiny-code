@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"tiny-code/internal/llm"
+	"litecode/internal/llm"
 )
 
 func TestCompactReplacesMessagesWithSummary(t *testing.T) {

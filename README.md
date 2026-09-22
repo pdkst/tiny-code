@@ -1,10 +1,10 @@
-# tiny-code
+# litecode
 
 一个使用 Go 编写的本地 TUI 代码助手，基于 Bubble Tea 框架：
 
 - Bubble Tea TUI 入口（非 TTY 自动回退 line mode）
 - Anthropic / OpenAI HTTP provider 封装（含 token 用量解析）
-- 会话持久化到 `.tinycode/`
+- 会话持久化到 `.litecode/`
 - 权限模式：`read` / `write` / `plan` / `bypass`，`Shift+Tab` 切换
 - 工具集：文件读写编辑、grep/glob 搜索、shell、web_fetch、todo_write
 - **sub_agent 子任务**：默认后台异步派发，可并发；`subagent_type` 在 agent 类型池中选人执行（Claude Code 风格）
@@ -12,7 +12,7 @@
 - AGENTS.md 工作区指令（项目级 + 用户全局），`/init` 生成、`/memory` 查看
 - `/compact` 会话压缩；`/context` `/cost` 用量查看
 - Skill：`SKILL.md` 自动发现；MCP：stdio / streamable HTTP
-- 自定义命令：`.tinycode/commands/*.md` 提示词模板（`$ARGUMENTS`）
+- 自定义命令：`.litecode/commands/*.md` 提示词模板（`$ARGUMENTS`）
 - `@文件` 引用补全并自动注入内容；`!` 直接执行 shell
 - 消息队列（忙碌时输入自动排队）、输入历史（空输入 ↑/↓）、`Ctrl+T` 任务清单
 
@@ -37,25 +37,25 @@ cp configs/config.example.json configs/config.json
 
 也支持环境变量覆盖：
 
-- `TINY_CODE_PROVIDER_TYPE`
-- `TINY_CODE_BASE_URL`
-- `TINY_CODE_API_KEY`
-- `TINY_CODE_MODEL`
-- `TINY_CODE_MODE`
-- `TINY_CODE_WORKSPACE_ROOT`
+- `LITECODE_PROVIDER_TYPE`
+- `LITECODE_BASE_URL`
+- `LITECODE_API_KEY`
+- `LITECODE_MODEL`
+- `LITECODE_MODE`
+- `LITECODE_WORKSPACE_ROOT`
 
 ## 启动
 
 TTY 环境启动：
 
 ```bash
-go run ./cmd/tiny-code --config configs/config.json
+go run ./cmd/litecode --config configs/config.json
 ```
 
 如果当前环境没有可用 TTY，会自动进入 line mode，适合管道或脚本验证：
 
 ```bash
-printf '/mode write\n@write .tinycode/demo.txt|hello\ny\n/exit\n' | go run ./cmd/tiny-code --config configs/config.json
+printf '/mode write\n@write .litecode/demo.txt|hello\ny\n/exit\n' | go run ./cmd/litecode --config configs/config.json
 ```
 
 ## Slash Commands
@@ -90,7 +90,7 @@ printf '/mode write\n@write .tinycode/demo.txt|hello\ny\n/exit\n' | go run ./cmd
 
 ### 自定义命令
 
-在 `<项目>/.tinycode/commands/*.md` 或 `~/.tinycode/commands/*.md`（项目同名覆盖）放置提示词模板：
+在 `<项目>/.litecode/commands/*.md` 或 `~/.litecode/commands/*.md`（项目同名覆盖）放置提示词模板：
 
 ```markdown
 ---
@@ -121,9 +121,9 @@ description: 审查指定文件的正确性
 
 Agent 人设与 subagent 类型共用一个定义池，三个来源合并（同名后者覆盖前者）：
 
-1. `~/.tinycode/agents.json`（JSON 数组，存量格式）
-2. `~/.tinycode/agents/*.md`（用户级）
-3. `<项目>/.tinycode/agents/*.md`（项目级）
+1. `~/.litecode/agents.json`（JSON 数组，存量格式）
+2. `~/.litecode/agents/*.md`（用户级）
+3. `<项目>/.litecode/agents/*.md`（项目级）
 
 Markdown 定义格式：
 
@@ -146,10 +146,10 @@ You are a code-exploration specialist...
 
 ## AGENTS.md
 
-tiny-code 支持 AGENTS.md 工作区指令文件，两处可选位置都会加载并注入系统提示：
+litecode 支持 AGENTS.md 工作区指令文件，两处可选位置都会加载并注入系统提示：
 
 - `<项目根>/AGENTS.md` — 项目级约定（建议提交到仓库）
-- `~/.tinycode/AGENTS.md` — 用户全局指令
+- `~/.litecode/AGENTS.md` — 用户全局指令
 
 - 每轮对话前重新读取，修改后无需重启即生效
 - `/init` 让模型分析代码库后写入项目级 AGENTS.md；文件已存在时会改进它。需要 `write` 模式
@@ -157,7 +157,7 @@ tiny-code 支持 AGENTS.md 工作区指令文件，两处可选位置都会加�
 
 ## Skills
 
-在项目 `.tinycode/skills/<name>/SKILL.md` 或用户 `~/.tinycode/skills/<name>/SKILL.md` 放置技能定义（项目级同名覆盖用户级）：
+在项目 `.litecode/skills/<name>/SKILL.md` 或用户 `~/.litecode/skills/<name>/SKILL.md` 放置技能定义（项目级同名覆盖用户级）：
 
 ```markdown
 ---
@@ -173,7 +173,7 @@ Instructions the model follows when this skill matches the task...
 
 ## MCP
 
-MCP 服务器配置放在 `~/.tinycode/mcp.json`（用户级）和 `.tinycode/mcp.json`（项目级，同名覆盖），支持 `{"mcpServers": {...}}` 包裹格式或裸对象格式：
+MCP 服务器配置放在 `~/.litecode/mcp.json`（用户级）和 `.litecode/mcp.json`（项目级，同名覆盖），支持 `{"mcpServers": {...}}` 包裹格式或裸对象格式：
 
 ```json
 {

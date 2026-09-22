@@ -176,11 +176,11 @@ func TestStoreSaveWritesLatestAndSnapshot(t *testing.T) {
 		t.Fatalf("Save returned error: %v", err)
 	}
 
-	latestPath := filepath.Join(root, ".tinycode", "state", "latest.json")
+	latestPath := filepath.Join(root, ".litecode", "state", "latest.json")
 	if _, err := os.Stat(latestPath); err != nil {
 		t.Fatalf("expected latest snapshot: %v", err)
 	}
-	snapshotDir := filepath.Join(root, ".tinycode", "state")
+	snapshotDir := filepath.Join(root, ".litecode", "state")
 	entries, err := os.ReadDir(snapshotDir)
 	if err != nil {
 		t.Fatalf("expected state snapshot dir: %v", err)

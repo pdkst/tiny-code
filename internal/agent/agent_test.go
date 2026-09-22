@@ -9,13 +9,13 @@ import (
 	"sync"
 	"testing"
 
-	"tiny-code/internal/config"
-	"tiny-code/internal/llm"
-	"tiny-code/internal/logger"
-	"tiny-code/internal/safety"
-	"tiny-code/internal/session"
-	"tiny-code/internal/skill"
-	"tiny-code/internal/tools"
+	"litecode/internal/config"
+	"litecode/internal/llm"
+	"litecode/internal/logger"
+	"litecode/internal/safety"
+	"litecode/internal/session"
+	"litecode/internal/skill"
+	"litecode/internal/tools"
 )
 
 // scriptedClient replays pre-built responses in order and records requests.
@@ -294,7 +294,7 @@ func TestSkillToolDefAppearsWhenSkillsExist(t *testing.T) {
 		{TextContent: "done"},
 	}, nil)
 	skillRoot := t.TempDir()
-	skillDir := filepath.Join(skillRoot, ".tinycode", "skills", "alpha")
+	skillDir := filepath.Join(skillRoot, ".litecode", "skills", "alpha")
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

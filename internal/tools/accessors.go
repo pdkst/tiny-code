@@ -1,6 +1,6 @@
 package tools
 
-import "tiny-code/internal/safety"
+import "litecode/internal/safety"
 
 func (t *FileTool) Workspace() string {
 	return t.checker.Workspace

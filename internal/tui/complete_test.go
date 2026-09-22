@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"tiny-code/internal/session"
+	"litecode/internal/session"
 )
 
 func TestFileMentionCompletion(t *testing.T) {

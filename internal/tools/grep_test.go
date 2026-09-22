@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"tiny-code/internal/safety"
+	"litecode/internal/safety"
 )
 
 func newSearchFixture(t *testing.T) (*FileTool, string) {

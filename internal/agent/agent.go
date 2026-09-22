@@ -10,11 +10,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"tiny-code/internal/config"
-	"tiny-code/internal/llm"
-	"tiny-code/internal/logger"
-	"tiny-code/internal/session"
-	"tiny-code/internal/tools"
+	"litecode/internal/config"
+	"litecode/internal/llm"
+	"litecode/internal/logger"
+	"litecode/internal/session"
+	"litecode/internal/tools"
 )
 
 type Dependencies struct {

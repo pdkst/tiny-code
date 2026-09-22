@@ -20,9 +20,9 @@ func TestDiscoverAgentMDFilesProjectOverridesUser(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(filepath.Join(home, ".tinycode", "agents", "explore.md"), "---\ndescription: user version\ntools: read_file, grep\n---\nUser prompt body.")
-	write(filepath.Join(home, ".tinycode", "agents", "notes.md"), "No frontmatter, name from file name.")
-	write(filepath.Join(root, ".tinycode", "agents", "explore.md"), "---\ndescription: project version\nmodel: glm-5.3-flash\n---\nProject prompt body.")
+	write(filepath.Join(home, ".litecode", "agents", "explore.md"), "---\ndescription: user version\ntools: read_file, grep\n---\nUser prompt body.")
+	write(filepath.Join(home, ".litecode", "agents", "notes.md"), "No frontmatter, name from file name.")
+	write(filepath.Join(root, ".litecode", "agents", "explore.md"), "---\ndescription: project version\nmodel: glm-5.3-flash\n---\nProject prompt body.")
 
 	defs := discoverAgentMDFiles(root)
 	byName := map[string]AgentDef{}
@@ -44,7 +44,7 @@ func TestDiscoverAgentMDFilesProjectOverridesUser(t *testing.T) {
 		t.Fatalf("prompt body missing: %+v", explore)
 	}
 	// The tools whitelist lives in the (shadowed) user file; parse it directly.
-	userExplore, err := parseAgentMD(filepath.Join(home, ".tinycode", "agents", "explore.md"), "user")
+	userExplore, err := parseAgentMD(filepath.Join(home, ".litecode", "agents", "explore.md"), "user")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,10 +62,10 @@ func TestAgentListMergesMDFilesOverJSON(t *testing.T) {
 	root := t.TempDir()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	if err := os.MkdirAll(filepath.Join(root, ".tinycode", "agents"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, ".litecode", "agents"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, ".tinycode", "agents", "reviewer.md"),
+	if err := os.WriteFile(filepath.Join(root, ".litecode", "agents", "reviewer.md"),
 		[]byte("---\ndescription: project reviewer\n---\nProject reviewer prompt."), 0o644); err != nil {
 		t.Fatal(err)
 	}

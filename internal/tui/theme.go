@@ -7,8 +7,8 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
-	"tiny-code/internal/tools"
-	"tiny-code/pkg/types"
+	"litecode/internal/tools"
+	"litecode/pkg/types"
 )
 
 // 集中配色与高影响面的界面渲染（状态栏、模式色、工具图标色、欢迎横幅）。
@@ -169,7 +169,7 @@ func todoBadge(store *tools.TodoStore) string {
 // welcomeBanner 是空会话时的首屏横幅：品牌 + 当前人设/模型 + 常用快捷键。
 // 只在会话为空且无流式内容时出现在顶部，随第一条消息一起滚出视野。
 func welcomeBanner(agent, model string) string {
-	title := lipgloss.NewStyle().Bold(true).Foreground(cAccent).Render("✦ tiny-code") +
+	title := lipgloss.NewStyle().Bold(true).Foreground(cAccent).Render("✦ litecode") +
 		lipgloss.NewStyle().Foreground(cFaint).Render(" v"+types.Version)
 	info := lipgloss.NewStyle().Foreground(lipgloss.Color("250")).
 		Render("  " + agent + " · " + model)

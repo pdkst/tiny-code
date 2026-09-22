@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"tiny-code/internal/slash"
+	"litecode/internal/slash"
 )
 
 // Completion popup: slash commands plus Claude-Code-style @file mentions.
@@ -26,7 +26,7 @@ type fileIndex struct {
 
 // excludedIndexDirs are skipped while walking (VCS, build output, deps).
 var excludedIndexDirs = map[string]bool{
-	".git": true, ".tinycode": true, "node_modules": true,
+	".git": true, ".litecode": true, "node_modules": true,
 	"dist": true, "build": true, "vendor": true, ".idea": true,
 	"target": true, "__pycache__": true,
 }

@@ -8,8 +8,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"tiny-code/internal/agent"
-	"tiny-code/internal/session"
+	"litecode/internal/agent"
+	"litecode/internal/session"
 )
 
 func newTestModel(t *testing.T) Model {

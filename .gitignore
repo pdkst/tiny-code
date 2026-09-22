@@ -1,9 +1,9 @@
 .DS_Store
-.tinycode/logs/
-.tinycode/sessions/
-.tinycode/state/
-.tinycode/tmp-write-test.txt
-/tiny-code
+.litecode/logs/
+.litecode/sessions/
+.litecode/state/
+.litecode/tmp-write-test.txt
+/litecode
 dist/
 configs/config.json
 configs/keys.json

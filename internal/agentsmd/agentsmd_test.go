@@ -41,7 +41,7 @@ func TestSectionProjectShadowsAndUserAppends(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, FileName), []byte("project rule"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	userDir := filepath.Join(home, ".tinycode")
+	userDir := filepath.Join(home, ".litecode")
 	if err := os.MkdirAll(userDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestUserOnly(t *testing.T) {
 	root := t.TempDir()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	userDir := filepath.Join(home, ".tinycode")
+	userDir := filepath.Join(home, ".litecode")
 	if err := os.MkdirAll(userDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

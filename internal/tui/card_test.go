@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"tiny-code/internal/session"
+	"litecode/internal/session"
 
 	tea "github.com/charmbracelet/bubbletea"
 )

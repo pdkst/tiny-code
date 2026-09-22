@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"tiny-code/internal/session"
-	"tiny-code/internal/slash"
+	"litecode/internal/session"
+	"litecode/internal/slash"
 )
 
 func TestSlashInitSubmitsPromptThroughAgent(t *testing.T) {

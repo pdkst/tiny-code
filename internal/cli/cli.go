@@ -6,7 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"tiny-code/internal/config"
+	"litecode/internal/config"
 )
 
 type Options struct {
@@ -18,7 +18,7 @@ type Options struct {
 }
 
 func Parse(args []string) (Options, error) {
-	fs := flag.NewFlagSet("tiny-code", flag.ContinueOnError)
+	fs := flag.NewFlagSet("litecode", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	var opts Options
 	cwd, err := os.Getwd()
@@ -38,7 +38,7 @@ func Parse(args []string) (Options, error) {
 }
 
 func PrintHelp() {
-	fmt.Println("tiny-code")
+	fmt.Println("litecode")
 	fmt.Println("  --config <path>   path to JSON config")
 	fmt.Println("  --workdir <path>  workspace root")
 	fmt.Println("  --mode <mode>     read-only|write|plan|unrestricted")

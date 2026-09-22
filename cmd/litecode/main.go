@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"os"
 
-	"tiny-code/internal/app"
-	"tiny-code/internal/cli"
-	"tiny-code/internal/tui"
-	"tiny-code/pkg/types"
+	"litecode/internal/app"
+	"litecode/internal/cli"
+	"litecode/internal/tui"
+	"litecode/pkg/types"
 )
 
 func main() {

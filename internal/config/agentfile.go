@@ -11,8 +11,8 @@ import (
 // the agent pool (main-conversation personas and sub_agent subagent_type both
 // select from it); project files shadow user files on the same name:
 //
-//	~/.tinycode/agents/<name>.md            (user)
-//	<workspace>/.tinycode/agents/<name>.md  (project)
+//	~/.litecode/agents/<name>.md            (user)
+//	<workspace>/.litecode/agents/<name>.md  (project)
 //
 // Format: optional frontmatter (name, description, tools, model) followed by
 // the agent's system prompt as the markdown body:
@@ -28,21 +28,21 @@ import (
 // call, so edits take effect on the next round without a restart (same
 // philosophy as AGENTS.md); the scan is a handful of stat/read calls.
 
-// UserAgentsMDDir returns ~/.tinycode/agents ("" when home is unavailable).
+// UserAgentsMDDir returns ~/.litecode/agents ("" when home is unavailable).
 func UserAgentsMDDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".tinycode", "agents")
+	return filepath.Join(home, ".litecode", "agents")
 }
 
-// ProjectAgentsMDDir returns <workspace>/.tinycode/agents.
+// ProjectAgentsMDDir returns <workspace>/.litecode/agents.
 func ProjectAgentsMDDir(workspaceRoot string) string {
 	if workspaceRoot == "" {
 		return ""
 	}
-	return filepath.Join(workspaceRoot, ".tinycode", "agents")
+	return filepath.Join(workspaceRoot, ".litecode", "agents")
 }
 
 // discoverAgentMDFiles scans both agent md directories, project entries last

@@ -8,9 +8,9 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"tiny-code/internal/agent"
-	"tiny-code/internal/config"
-	"tiny-code/internal/session"
+	"litecode/internal/agent"
+	"litecode/internal/config"
+	"litecode/internal/session"
 )
 
 // overlay identifies which modal overlay is active
@@ -35,7 +35,7 @@ func (m *Model) closeOverlay() {
 	m.overlay = overlayNone
 	m.configStep = 0
 	m.input.SetValue("")
-	m.input.Placeholder = "Ask tiny-code"
+	m.input.Placeholder = "Ask litecode"
 }
 
 func (m *Model) openOverlay(o overlay) {

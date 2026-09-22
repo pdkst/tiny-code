@@ -11,7 +11,7 @@ import (
 	"github.com/charmbracelet/glamour/styles"
 	"github.com/charmbracelet/lipgloss"
 
-	"tiny-code/internal/session"
+	"litecode/internal/session"
 )
 
 // mdState is a per-conversation markdown renderer with a content cache.
