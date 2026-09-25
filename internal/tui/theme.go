@@ -9,23 +9,25 @@ import (
 
 	"litecode/internal/tools"
 	"litecode/pkg/types"
+	"litecode/pkg/uikit"
 )
 
-// 集中配色与高影响面的界面渲染（状态栏、模式色、工具图标色、欢迎横幅）。
-// 256 色板，暗色终端下调校；改动颜色只动这里，不动各渲染文件的结构。
+// 集中配色与高影响面的界面渲染（状态栏、模式色、欢迎横幅）。色值直接
+// 别名 uikit.Default 调色板；主题调整优先改 uikit，这里只保留域到角色的
+// 映射（模式色、欢迎横幅组装）。
 
 var (
-	cAccent = lipgloss.Color("141") // 品牌紫：assistant 标记、提示、选中项
-	cUser   = lipgloss.Color("81")  // 用户消息青
-	cBody   = lipgloss.Color("246") // 工具输出正文
-	cFaint  = lipgloss.Color("240") // 填充点、次级提示
-	cSep    = lipgloss.Color("238") // 回合分隔线
-	cOK     = lipgloss.Color("114") // 成功 / 新增
-	cErr    = lipgloss.Color("203") // 失败 / 删除
-	cWarn   = lipgloss.Color("214") // 运行中 / 写入模式
-	cInfo   = lipgloss.Color("80")  // 计划模式 / 压缩中
-	cBarBg  = lipgloss.Color("237") // 状态栏底色
-	cInk    = lipgloss.Color("235") // 彩色徽章上的深色文字
+	cAccent = uikit.Default.Accent // 品牌紫：assistant 标记、提示、选中项
+	cUser   = uikit.Default.User   // 用户消息青
+	cBody   = uikit.Default.Body   // 工具输出正文
+	cFaint  = uikit.Default.Faint  // 填充点、次级提示
+	cSep    = uikit.Default.Sep    // 回合分隔线
+	cOK     = uikit.Default.OK     // 成功 / 新增
+	cErr    = uikit.Default.Err    // 失败 / 删除
+	cWarn   = uikit.Default.Warn   // 运行中 / 写入模式
+	cInfo   = uikit.Default.Info   // 计划模式 / 压缩中
+	cBarBg  = uikit.Default.BarBg  // 状态栏底色
+	cInk    = uikit.Default.Ink    // 彩色徽章上的深色文字
 )
 
 // modeColor 返回模式主色：状态栏徽章和输入框边框随 Shift+Tab 切换即时变色，
@@ -43,34 +45,10 @@ func modeColor(mode string) lipgloss.Color {
 	}
 }
 
-// toolColor 按工具类别给卡片图标/动词着色：shell 黄、读青、写绿、搜索蓝、
-// 子任务紫，未知工具中性灰。
-func toolColor(name string) lipgloss.Color {
-	switch name {
-	case "run_shell":
-		return lipgloss.Color("220")
-	case "read_file":
-		return cUser
-	case "write_file", "edit_file", "mkdir":
-		return cOK
-	case "grep", "glob", "list_files":
-		return lipgloss.Color("75")
-	case "sub_agent", "skill":
-		return cAccent
-	case "web_fetch":
-		return lipgloss.Color("173")
-	case "todo_write":
-		return cWarn
-	case "move", "delete":
-		return lipgloss.Color("179")
-	default:
-		return lipgloss.Color("245")
-	}
-}
-
 // statePill 渲染状态栏右侧的活动状态徽章（运行中/压缩中/已中断/出错）。
 func statePill(state string) string {
-	bg, icon, label := cBarBg, "", state
+	var bg lipgloss.Color
+	var icon, label string
 	switch state {
 	case "running":
 		bg, icon, label = cWarn, "⟳", "运行中"
@@ -83,51 +61,38 @@ func statePill(state string) string {
 	default:
 		return ""
 	}
-	return lipgloss.NewStyle().Bold(true).Foreground(cInk).Background(bg).Padding(0, 1).
-		Render(icon + " " + label)
+	return uikit.Pill(icon+" "+label, cInk, bg)
 }
 
 // renderStatusBar 组装单行状态栏：左侧模式徽章 + 人设 + 模型，右侧鼠标提示 +
 // 工作区 + 活动状态徽章。m.status 仍保留纯文本格式（slash 效果与测试依赖），
-// 这里只负责视觉呈现。
+// 这里只负责视觉呈现（布局交由 uikit.StatusBar）。
 func (m Model) renderStatusBar() string {
-	w := max(1, m.width)
-	seg := func(s string, fg lipgloss.Color, bold ...bool) string {
-		st := lipgloss.NewStyle().Foreground(fg).Background(cBarBg)
-		if len(bold) > 0 && bold[0] {
-			st = st.Bold(true)
-		}
-		return st.Render(s)
+	left := []uikit.Segment{
+		{Text: m.state.Mode, Fg: cInk, Bg: modeColor(m.state.Mode), Bold: true},
+		{Text: " ✦ ", Fg: cAccent, Bold: true},
+		{Text: m.cfg.Agent.Name, Fg: lipgloss.Color("15"), Bold: true},
+		{Text: " · ", Fg: cFaint},
+		{Text: m.state.Model, Fg: lipgloss.Color("250")},
 	}
-	pill := lipgloss.NewStyle().Bold(true).Foreground(cInk).
-		Background(modeColor(m.state.Mode)).Padding(0, 1).Render(m.state.Mode)
-	left := pill + seg(" ✦ ", cAccent, true) +
-		seg(m.cfg.Agent.Name, lipgloss.Color("15"), true) +
-		seg(" · ", cFaint) +
-		seg(m.state.Model, lipgloss.Color("250"), false)
-
-	var right string
+	var right []uikit.Segment
 	if !m.mouseEnabled {
-		right += seg("mouse off · /mouse", cFaint) + seg(" │ ", lipgloss.Color("244"))
+		right = append(right,
+			uikit.Segment{Text: "mouse off · /mouse", Fg: cFaint},
+			uikit.Segment{Text: " │ ", Fg: lipgloss.Color("244")})
 	}
 	if badge := todoBadge(m.todos); badge != "" {
-		right += badge + seg(" │ ", lipgloss.Color("244"))
+		right = append(right,
+			uikit.Segment{Text: badge},
+			uikit.Segment{Text: " │ ", Fg: lipgloss.Color("244")})
 	}
-	right += seg("⌂ ", cFaint) + seg(shortenHome(m.state.Workspace), lipgloss.Color("117"))
+	right = append(right,
+		uikit.Segment{Text: "⌂ ", Fg: cFaint},
+		uikit.Segment{Text: shortenHome(m.state.Workspace), Fg: lipgloss.Color("117")})
 	if p := statePill(m.statusState); p != "" {
-		right += " " + p
+		right = append(right, uikit.Segment{Text: " " + p})
 	}
-
-	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
-	if gap < 1 {
-		// 终端太窄放不下两侧：丢右侧，仅剩左侧时不再截断（终端自行裁剪）。
-		right = ""
-		gap = w - lipgloss.Width(left)
-		if gap < 0 {
-			return left
-		}
-	}
-	return left + seg(strings.Repeat(" ", gap), cBarBg) + right
+	return uikit.StatusBar(left, right, max(1, m.width), cBarBg)
 }
 
 // shortenHome 把工作区路径里的用户主目录缩写为 ~，状态栏更紧凑。
@@ -138,7 +103,8 @@ func shortenHome(path string) string {
 	return path
 }
 
-// todoBadge 渲染状态栏的待办进度徽章（有任务清单时才显示）。
+// todoBadge 渲染状态栏的待办进度徽章（有任务清单时才显示）：计数 + 迷你
+// 进度条，进行中黄色、全完成绿色、未开始灰色。
 func todoBadge(store *tools.TodoStore) string {
 	items := store.Items()
 	if len(items) == 0 {
@@ -153,27 +119,31 @@ func todoBadge(store *tools.TodoStore) string {
 			active++
 		}
 	}
-	style := lipgloss.NewStyle().Bold(true)
-	text := fmt.Sprintf("☑ %d/%d", done, len(items))
+	color := cFaint
 	switch {
 	case active > 0:
-		style = style.Foreground(cWarn)
+		color = cWarn
 	case done == len(items):
-		style = style.Foreground(cOK)
-	default:
-		style = style.Foreground(cFaint)
+		color = cOK
 	}
-	return style.Render(text)
+	text := lipgloss.NewStyle().Bold(true).Foreground(color).
+		Render(fmt.Sprintf("☑ %d/%d", done, len(items)))
+	bar := uikit.Bar(6, float64(done)/float64(len(items)), color, lipgloss.Color("8"))
+	return text + " " + bar
 }
 
-// welcomeBanner 是空会话时的首屏横幅：品牌 + 当前人设/模型 + 常用快捷键。
-// 只在会话为空且无流式内容时出现在顶部，随第一条消息一起滚出视野。
+// welcomeBanner 是空会话时的首屏横幅：渐变品牌标题 + 人设/模型 + 常用快捷
+// 键提示。只在会话为空且无流式内容时出现在顶部，随第一条消息滚出视野。
 func welcomeBanner(agent, model string) string {
-	title := lipgloss.NewStyle().Bold(true).Foreground(cAccent).Render("✦ litecode") +
-		lipgloss.NewStyle().Foreground(cFaint).Render(" v"+types.Version)
-	info := lipgloss.NewStyle().Foreground(lipgloss.Color("250")).
-		Render("  " + agent + " · " + model)
-	tips := lipgloss.NewStyle().Foreground(lipgloss.Color("244")).
-		Render("  /help 命令 · Shift+Tab 模式 · @ 引用文件 · ! shell")
-	return title + "\n" + info + "\n" + tips
+	return uikit.Banner{
+		Title:    "✦ litecode",
+		Version:  "v" + types.Version,
+		Subtitle: agent + " · " + model,
+		Items: []uikit.MenuItem{
+			{Key: "/help", Desc: "命令"},
+			{Key: "Shift+Tab", Desc: "模式"},
+			{Key: "@路径", Desc: "引用文件"},
+			{Key: "!命令", Desc: "shell"},
+		},
+	}.View()
 }

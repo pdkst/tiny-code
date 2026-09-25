@@ -2,13 +2,10 @@ package tui
 
 import (
 	"encoding/json"
-	"fmt"
-	"strings"
-
-	"github.com/charmbracelet/lipgloss"
 
 	"litecode/internal/agent"
 	"litecode/internal/tools"
+	"litecode/pkg/uikit"
 )
 
 // Workspace change tracking: file mutations observed through the file tools
@@ -95,48 +92,18 @@ func workspaceChangeFromCall(call agent.ToolCall) (changeEntry, bool) {
 
 // --- rendering ---
 
+// changesCard 是回合末的工作区变更汇总卡；域数据（JSON 条目）在这里翻译成
+// uikit.ChangesCard 的展示条目，渲染交给 SDK。
 type changesCard struct {
 	Entries []changeEntry
 	Width   int
 }
 
 func (c changesCard) View() string {
-	width := max(20, c.Width)
-	header := joinHeaderRow(
-		lipgloss.NewStyle().Bold(true).Foreground(cAccent).Render("⬒ 工作区变更"),
-		lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render(fmt.Sprintf("%d 个文件", len(c.Entries))),
-		width,
-	)
-	rows := []string{header}
-	shown := min(len(c.Entries), maxChangeRows)
-	for _, e := range c.Entries[:shown] {
-		rows = append(rows, "  "+renderChangeEntry(e))
+	entries := make([]uikit.ChangeEntry, len(c.Entries))
+	for i, e := range c.Entries {
+		badge, verb, color := uikit.ChangeBadge(e.Action)
+		entries[i] = uikit.ChangeEntry{Badge: badge, Verb: verb, Color: color, Path: e.Path, Dst: e.Dst}
 	}
-	if rest := len(c.Entries) - shown; rest > 0 {
-		rows = append(rows, styleHint.Render(fmt.Sprintf("  … 还有 %d 项", rest)))
-	}
-	return strings.Join(rows, "\n")
-}
-
-func renderChangeEntry(e changeEntry) string {
-	row := changeBadge(e.Action) + " " + e.Path
-	if e.Action == changeMoved && e.Dst != "" {
-		row += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("→ "+e.Dst)
-	}
-	return row
-}
-
-func changeBadge(action string) string {
-	letter, color := "•", lipgloss.Color("8")
-	switch action {
-	case changeCreated:
-		letter, color = "A", cOK
-	case changeUpdated:
-		letter, color = "M", lipgloss.Color("215")
-	case changeDeleted:
-		letter, color = "D", cErr
-	case changeMoved:
-		letter, color = "R", lipgloss.Color("80")
-	}
-	return lipgloss.NewStyle().Bold(true).Foreground(color).Render(letter)
+	return uikit.ChangesCard{Title: "⬒ 工作区变更", Entries: entries, Width: c.Width}.View()
 }

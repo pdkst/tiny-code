@@ -189,3 +189,66 @@ func TestStoreSaveWritesLatestAndSnapshot(t *testing.T) {
 		t.Fatal("expected at least one session snapshot")
 	}
 }
+func TestSetSubTracePersistsRoundTrip(t *testing.T) {
+	root := t.TempDir()
+	manager := NewManager(root)
+	if _, err := manager.LoadOrCreate("read", "test-model", root); err != nil {
+		t.Fatalf("LoadOrCreate failed: %v", err)
+	}
+	if err := manager.AppendLine(Line{Type: "tool", ToolName: "sub_agent", SubAgentID: "sub-1"}); err != nil {
+		t.Fatalf("AppendLine failed: %v", err)
+	}
+	if err := manager.PersistCurrent(); err != nil {
+		t.Fatalf("PersistCurrent failed: %v", err)
+	}
+
+	// 后台任务在回合结束后才完成：轨迹要能增量落盘到已持久化的会话。
+	trace := []Line{
+		{Type: "user", Content: "子任务"},
+		{Type: "tool", ToolName: "grep", ToolOutput: "match"},
+		{Type: "assistant", Content: "最终报告"},
+	}
+	if err := manager.SetSubTrace(0, trace); err != nil {
+		t.Fatalf("SetSubTrace failed: %v", err)
+	}
+
+	_, lines, err := manager.loadSession(manager.Current().ID)
+	if err != nil {
+		t.Fatalf("loadSession failed: %v", err)
+	}
+	if len(lines) != 1 || len(lines[0].SubTrace) != 3 {
+		t.Fatalf("sub trace not persisted: %+v", lines)
+	}
+	if lines[0].SubTrace[1].ToolName != "grep" || lines[0].SubTrace[2].Content != "最终报告" {
+		t.Fatalf("trace content mismatch: %+v", lines[0].SubTrace)
+	}
+
+	// 越界索引报错而不是 panic。
+	if err := manager.SetSubTrace(9, trace); err == nil {
+		t.Fatal("out-of-range SetSubTrace should fail")
+	}
+}
+
+func TestLinesToMessagesSkipSubTrace(t *testing.T) {
+	lines := []Line{
+		{Type: "user", Content: "派发子任务"},
+		{Type: "tool", ToolName: "sub_agent", ToolOutput: "最终报告",
+			SubAgentID: "sub-1",
+			SubTrace: []Line{
+				{Type: "user", Content: "内部任务"},
+				{Type: "tool", ToolName: "grep", ToolOutput: "内部过程输出"},
+				{Type: "assistant", Content: "内部结论"},
+			}},
+	}
+	msgs := LinesToMessages(lines)
+	for _, msg := range msgs {
+		for _, part := range []string{msg.Content, msg.Thinking} {
+			if strings.Contains(part, "内部过程输出") || strings.Contains(part, "内部结论") {
+				t.Fatalf("sub trace leaked into LLM context: %+v", msg)
+			}
+		}
+		if msg.ToolResult != nil && strings.Contains(msg.ToolResult.Content, "内部过程输出") {
+			t.Fatalf("sub trace leaked into tool result: %+v", msg.ToolResult)
+		}
+	}
+}

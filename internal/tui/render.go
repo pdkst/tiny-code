@@ -2,7 +2,6 @@ package tui
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
 
@@ -12,6 +11,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"litecode/internal/session"
+	"litecode/pkg/uikit"
 )
 
 // mdState is a per-conversation markdown renderer with a content cache.
@@ -70,7 +70,6 @@ type convView struct {
 	textPos        int // typewriter offset into streamText
 	thinkPos       int // typewriter offset into streamThinking
 	busy           bool
-	thinkPhase     int
 	expandedTools  map[int]bool
 	// collapsedThinking marks blocks the user folded up; absent = expanded
 	// (zcode style: reasoning stays readable), -1 is the streaming block.
@@ -88,6 +87,9 @@ type convView struct {
 	// subMeta carries each delegated run's task text and subagent_type so a
 	// task_output line can render as the same agent's card (◈ 子任务).
 	subMeta map[string]subMeta
+	// frame 是渲染动画帧（renderTick 计数）：运行中卡片与流式思考块的
+	// spinner/呼吸色由它驱动；历史内容不使用帧，静止渲染。
+	frame int
 	// pendingPanes lists running panes with no linked tool line yet (the
 	// sub_agent call is still executing); each gets a synthesized live card
 	// at the bottom so the run is visible and clickable from dispatch time.
@@ -115,23 +117,28 @@ func thinkingLabel(collapsed bool, d time.Duration) string {
 	if collapsed {
 		state = "▸"
 	}
-	if d > 0 {
-		return fmt.Sprintf("%s 思考 · 持续了 %s", state, humanizeDuration(d))
-	}
-	return state + " 思考"
+	return thinkingLabelText(state, d)
 }
 
-// humanizeDuration renders a duration the way zcode does ("不到 1 秒",
-// "12 秒", "1 分 5 秒").
-func humanizeDuration(d time.Duration) string {
-	switch {
-	case d < time.Second:
-		return "不到 1 秒"
-	case d < time.Minute:
-		return fmt.Sprintf("%d 秒", int(d.Seconds()+0.5))
-	default:
-		return fmt.Sprintf("%d 分 %d 秒", int(d.Minutes()), int(d.Seconds())%60)
+// thinkingLabelLive 是流式中思考块的头部：展开时旋转 spinner 取代 ▾，
+// 折叠后仍是 ▸（点击可再展开）。时长实时走 HumanDuration。
+func thinkingLabelLive(collapsed bool, d time.Duration, frame int) string {
+	if collapsed {
+		return thinkingLabelText("▸", d)
 	}
+	spin := lipgloss.NewStyle().Foreground(cAccent).Bold(true).Render(uikit.Frame(frame, uikit.FramesDots))
+	return spin + " 思考" + thinkingTextSuffix(d)
+}
+
+func thinkingLabelText(state string, d time.Duration) string {
+	return state + " 思考" + thinkingTextSuffix(d)
+}
+
+func thinkingTextSuffix(d time.Duration) string {
+	if d > 0 {
+		return " · 持续了 " + uikit.HumanDuration(d)
+	}
+	return ""
 }
 
 // parseDuration parses a persisted Duration string, 0 when empty/invalid.
@@ -145,10 +152,10 @@ func parseDuration(s string) time.Duration {
 // separators between turns and blocks.
 func renderConversation(v convView) string {
 	var result []string
-	userMark := lipgloss.NewStyle().Foreground(cUser).Bold(true).Render("❯")
-	assistantMark := lipgloss.NewStyle().Foreground(cAccent).Bold(true).Render("✦")
-	redDot := lipgloss.NewStyle().Foreground(cErr).Render("●")
-	grayDot := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("●")
+	userMark := uikit.Mark("❯", cUser)
+	assistantMark := uikit.Mark("✦", cAccent)
+	redDot := uikit.Dot(cErr)
+	grayDot := uikit.Dot(lipgloss.Color("8"))
 	sepStyle := lipgloss.NewStyle().Foreground(cSep)
 
 	// contentRow tracks the cumulative viewport ROW index. Toggle targets must
@@ -221,7 +228,7 @@ func renderConversation(v convView) string {
 					grayDot+" "+thinkingStyle.Render(thinkingLabel(collapsed, parseDuration(line.Duration))))
 				if !collapsed {
 					thinkingStyleExpanded := lipgloss.NewStyle().Foreground(cBody).PaddingLeft(4).Width(contentWidth)
-					appendContent(thinkingStyleExpanded.Render(truncateOutput(line.Thinking, maxThinkingLines)))
+					appendContent(thinkingStyleExpanded.Render(uikit.TruncateLines(line.Thinking, maxThinkingLines)))
 				}
 			}
 			rendered := v.md.render(line.Content, contentWidth)
@@ -252,6 +259,7 @@ func renderConversation(v convView) string {
 				Expanded: v.expandedTools[i],
 				Replay:   v.subAgentLines[i] != "",
 				FileView: fileView,
+				Frame:    v.frame,
 				Width:    vw,
 			}
 			// A sub_agent card whose run is still streaming shows live state
@@ -337,6 +345,7 @@ func renderConversation(v convView) string {
 			Failed:  badge.failed,
 			Elapsed: badge.elapsed,
 			Replay:  true,
+			Frame:   v.frame,
 			Width:   vw,
 		}
 		view := card.View()
@@ -357,23 +366,33 @@ func renderConversation(v convView) string {
 			gap()
 			thinkingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Italic(true).PaddingLeft(2)
 			collapsed := v.collapsedThinking[-1]
+			// 流式中的思考块：展开时头部用旋转 spinner 标示"正在思考"，
+			// 历史行保持灰点 ▾。
+			mark := grayDot + " "
+			label := thinkingLabel(collapsed, v.thinkElapsed)
+			if v.busy && !collapsed {
+				label = thinkingLabelLive(false, v.thinkElapsed, v.frame)
+			}
 			toggleAt(toggleLine{kind: "thinking", lineIndex: -1},
-				grayDot+" "+thinkingStyle.Render(thinkingLabel(collapsed, v.thinkElapsed)))
+				mark+thinkingStyle.Render(label))
 			if !collapsed {
 				thinkingStyleExpanded := lipgloss.NewStyle().Foreground(cBody).PaddingLeft(4).Width(contentWidth)
 				appendContent(thinkingStyleExpanded.Render(
-					truncateOutput(visibleSlice(v.streamThinking, v.thinkPos), maxThinkingLines)))
+					uikit.TruncateLines(uikit.Visible(v.streamThinking, v.thinkPos), maxThinkingLines)))
 			}
 		}
 		if v.streamText != "" {
-			rendered := v.md.render(visibleSlice(v.streamText, v.textPos), contentWidth)
+			rendered := v.md.render(uikit.Visible(v.streamText, v.textPos), contentWidth)
 			assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
 			appendContent(assistantMark + " " + assistantStyle.Render(rendered))
 		}
 	} else if v.busy {
+		// 忙碌指示：星轨 spinner + 呼吸色，省略号按帧推进。
 		gap()
-		dots := strings.Repeat("·", v.thinkPhase+1)
-		appendContent(lipgloss.NewStyle().Foreground(cAccent).Bold(true).Render("✻") + " " +
+		pulse := uikit.Pulse(v.frame, 2, uikit.RampAccent)
+		spin := lipgloss.NewStyle().Foreground(pulse).Bold(true).Render(uikit.Frame(v.frame, uikit.FramesSpark))
+		dots := uikit.Frame(v.frame/2+1, uikit.FramesEllipsis)
+		appendContent(spin + " " +
 			lipgloss.NewStyle().Foreground(lipgloss.Color("140")).Italic(true).PaddingLeft(2).Render("思考中"+dots))
 	}
 	return strings.Join(result, "\n")
@@ -395,7 +414,6 @@ type subAgentPane struct {
 	textPos        int
 	thinkPos       int
 	running        bool
-	thinkPhase     int
 	tickCount      int
 	// bg marks a run dispatched with run_in_background: it outlives the
 	// dispatching agent turn, so turn-end must not force-finalize the pane.
@@ -432,7 +450,6 @@ func (p *subAgentPane) view(width int) convView {
 		textPos:           p.textPos,
 		thinkPos:          p.thinkPos,
 		busy:              p.running,
-		thinkPhase:        p.thinkPhase,
 		expandedTools:     p.expandedTools,
 		collapsedThinking: p.collapsedThinking,
 		md:                &p.md,
@@ -484,11 +501,8 @@ func (p *subAgentPane) advance() {
 		return
 	}
 	p.tickCount++
-	if p.streamText == "" && p.streamThinking == "" && p.tickCount%4 == 0 {
-		p.thinkPhase = (p.thinkPhase + 1) % 3
-	}
-	p.textPos = revealPos(p.streamText, p.textPos)
-	p.thinkPos = revealPos(p.streamThinking, p.thinkPos)
+	p.textPos = uikit.Reveal(p.streamText, p.textPos)
+	p.thinkPos = uikit.Reveal(p.streamThinking, p.thinkPos)
 }
 
 // applyEvent folds one sub-agent event into the pane.

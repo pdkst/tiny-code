@@ -94,6 +94,13 @@ func (m *stubManager) RenameCurrent(name string) error {
 	return nil
 }
 func (m *stubManager) PersistCurrent() error { return nil }
+func (m *stubManager) SetSubTrace(idx int, trace []session.Line) error {
+	if idx < 0 || idx >= len(m.lines) {
+		return fmt.Errorf("line index %d out of range (%d lines)", idx, len(m.lines))
+	}
+	m.lines[idx].SubTrace = trace
+	return nil
+}
 func (m *stubManager) LastLines(n int) []session.Line {
 	if n <= 0 || len(m.lines) <= n {
 		return m.lines
@@ -540,7 +547,7 @@ func TestThinkingStreamsVisiblyDuringThinkingPhase(t *testing.T) {
 	if !strings.Contains(content, "step by step carefully") {
 		t.Fatalf("thinking content must be visible while streaming:\n%s", content)
 	}
-	if !strings.Contains(content, "▾ 思考") {
+	if !strings.Contains(content, "思考 · 持续了") {
 		t.Fatalf("expanded thinking header must render:\n%s", content)
 	}
 }
@@ -570,7 +577,7 @@ func TestAnswerKeepsThinkingVisible(t *testing.T) {
 	if !strings.Contains(content, "step by step") {
 		t.Fatal("thinking content must stay visible once the answer starts")
 	}
-	if !strings.Contains(content, "▾ 思考") {
+	if !strings.Contains(content, "思考 · 持续了") {
 		t.Fatalf("expanded thinking header must render:\n%s", content)
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -24,6 +23,7 @@ import (
 	"litecode/internal/session"
 	"litecode/internal/slash"
 	"litecode/internal/tools"
+	"litecode/pkg/uikit"
 )
 
 const (
@@ -67,6 +67,9 @@ type SessionManager interface {
 	RenameCurrent(name string) error
 	PersistCurrent() error
 	LastLines(n int) []session.Line
+	// SetSubTrace attaches a finished sub-agent's replay trail to the line at
+	// idx, persisting immediately when the session is already on disk.
+	SetSubTrace(idx int, trace []session.Line) error
 }
 
 type SessionStore interface {
@@ -128,7 +131,6 @@ type Model struct {
 	// Tool expansion
 	expandedTools   map[int]bool
 	currentResponse string
-	thinkingPhase   int
 	// Thinking display: blocks are expanded by default (zcode style — the
 	// reasoning text stays readable); the map marks blocks the user collapsed.
 	collapsedThinking map[int]bool
@@ -679,11 +681,13 @@ func (m *Model) relinkSubLines() {
 }
 
 // seedSubPaneFromHistory rebuilds a replay pane that has no live state (the
-// session was reloaded): task and type come from the dispatch line, the
-// report from the task_output result — or the synchronous sub_agent output —
-// so the modal shows the same content the live replay did.
+// session was reloaded): the persisted sub_trace on the dispatch line restores
+// every node the live replay showed (task, thinking, tool calls, report);
+// sessions saved before that field exist fall back to task + report rebuilt
+// from the dispatch and task_output lines.
 func (m *Model) seedSubPaneFromHistory(pane *subAgentPane, id string) {
 	var task, agentType, dispatchOut, report string
+	var trace []session.Line
 	for i, l := range m.manager.CurrentLines() {
 		if l.Type != "tool" {
 			continue
@@ -695,6 +699,7 @@ func (m *Model) seedSubPaneFromHistory(pane *subAgentPane, id string) {
 			}
 			task, agentType = subAgentTaskMeta(l.ToolInput)
 			dispatchOut = l.ToolOutput
+			trace = l.SubTrace
 		case "task_output":
 			if taskIDFromInput(l.ToolInput) != id {
 				continue
@@ -710,6 +715,17 @@ func (m *Model) seedSubPaneFromHistory(pane *subAgentPane, id string) {
 	}
 	pane.task = task
 	pane.agentType = agentType
+	// Full trail persisted: replay it verbatim so the modal shows the same
+	// nodes (thinking, tool calls) the live pane did.
+	if len(trace) > 0 {
+		pane.lines = append(pane.lines, trace...)
+		for _, l := range trace {
+			if l.Type == "error" {
+				pane.failed = true
+			}
+		}
+		return
+	}
 	if report == "" {
 		report = dispatchOut // a synchronous run's output is the report itself
 	}
@@ -788,6 +804,9 @@ func (m *Model) applySubAgentEvent(ev subAgentEvent) {
 	// dispatching turn may be long over, and the model only sees the report
 	// once it calls task_output.
 	if ev.Kind == "done" || ev.Kind == "error" {
+		// The pane is finalized: persist the full node trail onto the dispatch
+		// line so a reloaded session replays every step, not just the report.
+		m.persistSubTrace(pane)
 		if pane.bg {
 			note := "后台子任务 " + ev.ID + " 已完成 — 用 task_output（task_id: \"" + ev.ID + "\"）获取报告"
 			if ev.Kind == "error" {
@@ -807,6 +826,27 @@ func (m *Model) applySubAgentEvent(ev subAgentEvent) {
 	}
 	// Newly opened pane may not have a viewport yet (if it was never shown
 	// the pane is rendered lazily on open via ensureSubPaneLayout).
+}
+
+// persistSubTrace snapshots a finished sub-agent pane's full node trail (task,
+// thinking, tool calls, report) onto its sub_agent dispatch line. Background
+// runs finishing after their turn rely on this to update the already-persisted
+// line; failures only cost the post-reload replay, never the live session.
+func (m *Model) persistSubTrace(pane *subAgentPane) {
+	if pane == nil || len(pane.lines) == 0 {
+		return
+	}
+	for i, l := range m.manager.CurrentLines() {
+		if l.Type != "tool" || l.ToolName != "sub_agent" || subLineID(l, i) != pane.id {
+			continue
+		}
+		trace := append([]session.Line(nil), pane.lines...)
+		if err := m.manager.SetSubTrace(i, trace); err != nil {
+			// 轨迹持久化失败只影响重载后的回放，不打断会话。
+			m.appendLine(session.Line{Type: "system", Content: "子任务轨迹保存失败: " + err.Error()})
+		}
+		return
+	}
 }
 
 // finishSubPanes stops panes whose run cannot report its own end after a main
@@ -835,23 +875,6 @@ func (m *Model) clearSubPanes() {
 	m.resetTurnChanges()
 }
 
-// revealPos advances a typewriter offset through s, adaptively: the reveal
-// accelerates for long content so it always catches up shortly after the last
-// chunk arrives. The returned offset is a rune boundary.
-func revealPos(s string, pos int) int {
-	if pos >= len(s) {
-		return len(s)
-	}
-	pos += max(4, (len(s)-pos)/3)
-	if pos > len(s) {
-		pos = len(s)
-	}
-	for pos < len(s) && !utf8.RuneStart(s[pos]) {
-		pos++
-	}
-	return pos
-}
-
 func (m *Model) renderLines() string {
 	m.toggleTargets = make(map[int]toggleLine)
 	m.relinkSubLines()
@@ -870,10 +893,10 @@ func (m *Model) renderLines() string {
 		textPos:           m.typewriterPos,
 		thinkPos:          m.thinkingTypewriterPos,
 		busy:              m.busy,
-		thinkPhase:        m.thinkingPhase,
 		expandedTools:     m.expandedTools,
 		collapsedThinking: m.collapsedThinking,
 		thinkElapsed:      m.thinkingDuration(),
+		frame:             m.tickCount,
 		md:                &m.md,
 		width:             m.viewport.Width,
 		targets:           m.toggleTargets,
@@ -885,39 +908,11 @@ func (m *Model) renderLines() string {
 	return content
 }
 
-// visibleSlice returns s[:pos] snapped forward to a rune boundary, so the
-// typewriter never cuts a multi-byte character in half.
-func visibleSlice(s string, pos int) string {
-	if pos >= len(s) {
-		return s
-	}
-	for pos > 0 && pos < len(s) && !utf8.RuneStart(s[pos]) {
-		pos++
-	}
-	return s[:pos]
-}
-
 // --- generic list rendering ---
 
+// renderSelectList 渲染浮层选择列表；样式与布局统一由 uikit.SelectList 提供。
 func renderSelectList(header string, items []string, current string, selectedIndex int) string {
-	lines := make([]string, 0, len(items)+1)
-	lines = append(lines, styleBold.Render(header))
-
-	for i, item := range items {
-		line := item
-		if item == current {
-			line = styleCurrent.Render(item + " (current)")
-		} else {
-			line = styleItem.Render(item)
-		}
-		if i == selectedIndex {
-			lines = append(lines, styleSelected.Render("> "+line))
-		} else {
-			lines = append(lines, "  "+line)
-		}
-	}
-
-	return lipgloss.NewStyle().Padding(1, 2).Render(strings.Join(lines, "\n"))
+	return uikit.SelectList(header, items, current, selectedIndex)
 }
 
 // --- Update: main dispatch ---
@@ -935,11 +930,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.tickCount++
-		if m.currentResponse == "" && m.thinkingContent == "" && m.tickCount%4 == 0 {
-			m.thinkingPhase = (m.thinkingPhase + 1) % 3
-		}
-		m.typewriterPos = revealPos(m.currentResponse, m.typewriterPos)
-		m.thinkingTypewriterPos = revealPos(m.thinkingContent, m.thinkingTypewriterPos)
+		m.typewriterPos = uikit.Reveal(m.currentResponse, m.typewriterPos)
+		m.thinkingTypewriterPos = uikit.Reveal(m.thinkingContent, m.thinkingTypewriterPos)
 		m.updateViewportStreaming()
 		// Sub-agent panes stream in parallel; advance their typewriters too.
 		for _, pane := range m.subPanes {
@@ -1008,6 +1000,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Finalize any pending streaming text before appending the tool line,
 		// so the text appears above the tool call in correct order.
 		m.flushStreamingLine()
+		// A synchronous sub_agent run has already streamed its done event by
+		// the time the tool line lands (onTool fires after execution), so the
+		// pane holds the full node trail — persist it onto the dispatch line
+		// for post-reload replay.
+		var subTrace []session.Line
+		if msg.call.SubAgentID != "" && !msg.call.SubAgentAsync {
+			if pane := m.subPanes[msg.call.SubAgentID]; pane != nil {
+				pane.finalize()
+				pane.running = false
+				subTrace = append([]session.Line(nil), pane.lines...)
+				pane.repaint(max(20, pane.vp.Width), false)
+			}
+		}
 		m.appendLine(session.Line{
 			Type:       "tool",
 			ToolName:   msg.call.Name,
@@ -1016,6 +1021,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			ToolOutput: msg.call.Output,
 			Failed:     !msg.call.Succeeded,
 			SubAgentID: msg.call.SubAgentID,
+			SubTrace:   subTrace,
 		})
 		m.expandedTools[len(m.manager.CurrentLines())-1] = false
 		if msg.call.Name == "todo_write" {
@@ -1024,14 +1030,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.call.SubAgentID != "" {
 			lineIdx := len(m.manager.CurrentLines()) - 1
 			m.subAgentByLine[lineIdx] = msg.call.SubAgentID
-			// The done event normally finalizes the pane; do it defensively in
-			// case the event was dropped or arrived before the tool line — but
-			// not for an async dispatch, whose run is only just beginning.
-			if pane := m.subPanes[msg.call.SubAgentID]; pane != nil && !msg.call.SubAgentAsync {
-				pane.finalize()
-				pane.running = false
-				pane.repaint(max(20, pane.vp.Width), false)
-			}
 			m.updateViewportStreaming()
 		}
 		if pending := msg.call.Pending; pending != nil {

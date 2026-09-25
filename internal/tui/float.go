@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"litecode/internal/session"
+	"litecode/pkg/uikit"
 )
 
 // Floating panes: the file viewer opened from file tool cards docks to the
@@ -150,7 +151,7 @@ func (m Model) renderFileViewPane() (string, int) {
 // renderSubOverlay renders the open sub-agent replay as a centered floating
 // block: a state-colored header bar (title left, run state and ✕ close chip
 // right) over a rounded box holding the replay viewport. Esc and a second
-// click on the card close it too.
+// click on the card close it too. 运行中的头部状态带旋转 spinner 与呼吸色。
 func (m Model) renderSubOverlay() string {
 	pane := m.activePane()
 	if pane == nil {
@@ -163,7 +164,11 @@ func (m Model) renderSubOverlay() string {
 	case pane.running:
 		state, stateColor, border = "运行中", cWarn, cWarn
 	case pane.failed:
-		state, stateColor, border = "失败", cErr, cardBorderFail
+		state, stateColor, border = "失败", cErr, uikit.BorderFail
+	}
+	if pane.running {
+		state = uikit.Frame(m.tickCount, uikit.FramesSpark) + " " + lipgloss.NewStyle().
+			Foreground(uikit.Pulse(m.tickCount, 2, uikit.RampWarn)).Render(state)
 	}
 	title := "◈ 子任务"
 	if pane.agentType != "" {
@@ -171,25 +176,10 @@ func (m Model) renderSubOverlay() string {
 	}
 	title += ": " + pane.task
 	right := lipgloss.NewStyle().Foreground(stateColor).Render(state) + "  " +
-		lipgloss.NewStyle().Foreground(cInk).Background(cErr).Bold(true).Render("✕") + " " +
+		uikit.Pill("✕", cInk, cErr) + " " +
 		lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Render("esc 关闭") + " "
-	inner := max(8, w-2) // header padding
-	title = truncateToWidth(title, max(8, inner-lipgloss.Width(right)))
-	if gap := inner - lipgloss.Width(title) - lipgloss.Width(right); gap > 0 {
-		title += strings.Repeat(" ", gap) // push the close chip to the right edge
-	}
-	header := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("15")).
-		Background(lipgloss.Color("62")).
-		Padding(0, 1).
-		Width(w).
-		Render(title + right)
-	box := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(border).
-		PaddingLeft(1).PaddingRight(1).
-		Width(w - 4).
-		Render(pane.vp.View())
+	header := uikit.HeaderBar(title, right, w, lipgloss.Color("62"))
+	box := uikit.Box(pane.vp.View(), w-2, border)
 	return header + "\n" + box
 }
 
@@ -199,19 +189,8 @@ func (m Model) renderSubOverlay() string {
 func (m Model) floatPaneBlock(title, hint string, vp viewport.Model) (string, int) {
 	w := m.floatPaneWidth()
 	hint = " · " + hint + " "
-	title = truncateToWidth(title, max(8, w-lipgloss.Width(hint)-4))
-	header := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("15")).
-		Background(lipgloss.Color("62")).
-		Padding(0, 1).
-		Width(w).
-		Render(title + hint)
-	box := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("62")).
-		PaddingLeft(1).PaddingRight(1).
-		Width(w - 4).
-		Render(vp.View())
+	header := uikit.HeaderBar(title, hint, w, lipgloss.Color("62"))
+	box := uikit.Box(vp.View(), w-2, lipgloss.Color("62"))
 	return header + "\n" + box, w
 }
 

@@ -24,8 +24,12 @@ type Line struct {
 	// SubAgentID links a sub_agent dispatch (and the task_output call that
 	// collects its report) to the replay pane, so history reloads can reopen
 	// the same agent's modal.
-	SubAgentID string    `json:"sub_agent_id,omitempty"`
-	Timestamp  time.Time `json:"timestamp"`
+	SubAgentID string `json:"sub_agent_id,omitempty"`
+	// SubTrace snapshots the sub-agent run's full node trail (task, thinking,
+	// tool calls, report) onto the dispatch line, so a reloaded session can
+	// replay every step instead of only the final report. Never fed to the LLM.
+	SubTrace  []Line    `json:"sub_trace,omitempty"`
+	Timestamp time.Time `json:"timestamp"`
 }
 
 // Session represents a single conversation session.
@@ -147,6 +151,27 @@ func (m *Manager) AppendLine(line Line) error {
 
 	line.Timestamp = time.Now()
 	m.currentLines = append(m.currentLines, line)
+	m.current.UpdatedAt = time.Now()
+	if m.persisted {
+		return m.saveSession()
+	}
+	return nil
+}
+
+// SetSubTrace attaches a sub-agent's replay trail to the line at idx in place
+// and persists immediately when the session is already on disk (background
+// runs finish long after the dispatching turn, so this is the only write).
+func (m *Manager) SetSubTrace(idx int, trace []Line) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.current == nil {
+		return fmt.Errorf("no active session")
+	}
+	if idx < 0 || idx >= len(m.currentLines) {
+		return fmt.Errorf("line index %d out of range (%d lines)", idx, len(m.currentLines))
+	}
+	m.currentLines[idx].SubTrace = trace
 	m.current.UpdatedAt = time.Now()
 	if m.persisted {
 		return m.saveSession()

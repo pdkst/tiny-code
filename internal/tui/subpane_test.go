@@ -642,3 +642,120 @@ func TestMouseToggleCommand(t *testing.T) {
 		t.Fatalf("/mouse should re-enable: enabled=%v status=%q", model.mouseEnabled, model.status)
 	}
 }
+
+// TestSyncToolLineCarriesSubTrace verifies the synchronous path: by the time
+// the tool line lands the pane has streamed its whole run, and the persisted
+// line carries the full node trail for post-reload replay.
+func TestSyncToolLineCarriesSubTrace(t *testing.T) {
+	model := newTestModel(t)
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"start","task":"查问题"`)))
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"thinking","text":"分析中"`)))
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"tool","toolName":"grep","toolInput":"{\"pattern\":\"bug\"}","toolOutput":"a.go:1"`)))
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"text","text":"结论"`)))
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"done"`)))
+	updated, _ := model.Update(toolMsg{call: agent.ToolCall{
+		Name: "sub_agent", Input: `{"task":"查问题"}`, Output: "结论", SubAgentID: "sub-1",
+	}})
+	model = updated.(Model)
+
+	lines := model.manager.CurrentLines()
+	last := lines[len(lines)-1]
+	if len(last.SubTrace) == 0 {
+		t.Fatalf("sync sub_agent line should persist the pane trail, lines=%+v", last)
+	}
+	var kinds []string
+	for _, l := range last.SubTrace {
+		kinds = append(kinds, l.Type)
+	}
+	// tool 事件先折叠流式文本：user, assistant(思考+文本), tool, assistant(结论)
+	if got := strings.Join(kinds, ","); got != "user,assistant,tool,assistant" {
+		t.Fatalf("unexpected trail: %s", got)
+	}
+	if last.SubTrace[2].ToolName != "grep" || last.SubTrace[2].ToolOutput != "a.go:1" {
+		t.Fatalf("trail tool node incomplete: %+v", last.SubTrace[2])
+	}
+}
+
+// TestAsyncDonePersistsTraceToDispatchLine verifies the background path: the
+// dispatch line is persisted first, and the late done event attaches the full
+// trail onto it so a reload replays every step.
+func TestAsyncDonePersistsTraceToDispatchLine(t *testing.T) {
+	model := newTestModel(t)
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"start","task":"后台扫描","bg":true`)))
+	updated, _ := model.Update(toolMsg{call: agent.ToolCall{
+		Name: "sub_agent", Input: `{"task":"后台扫描"}`, Output: "dispatched", SubAgentID: "sub-1", SubAgentAsync: true,
+	}})
+	model = updated.(Model)
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"tool","toolName":"read_file","toolInput":"{\"path\":\"x.go\"}","toolOutput":"body"`)))
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"text","text":"扫描完成"`)))
+	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"done"`)))
+
+	// The dispatch line is the first tool line; its trail must hold the whole run.
+	var dispatch *session.Line
+	for i := range model.manager.CurrentLines() {
+		l := &model.manager.CurrentLines()[i]
+		if l.ToolName == "sub_agent" {
+			dispatch = l
+			break
+		}
+	}
+	if dispatch == nil || len(dispatch.SubTrace) == 0 {
+		t.Fatalf("dispatch line should carry the trail after done: %+v", dispatch)
+	}
+	foundTool, foundText := false, false
+	for _, l := range dispatch.SubTrace {
+		if l.Type == "tool" && l.ToolName == "read_file" {
+			foundTool = true
+		}
+		if l.Type == "assistant" && strings.Contains(l.Content, "扫描完成") {
+			foundText = true
+		}
+	}
+	if !foundTool || !foundText {
+		t.Fatalf("trail missing nodes (tool=%v text=%v): %+v", foundTool, foundText, dispatch.SubTrace)
+	}
+}
+
+// TestHistoryReloadSeedsFullTrace verifies the actual gap this feature closes:
+// a reloaded session replays every node of the run (thinking, tool calls) —
+// not just the task and the final report — from the persisted sub_trace.
+func TestHistoryReloadSeedsFullTrace(t *testing.T) {
+	model := newTestModel(t)
+	model.appendLine(session.Line{
+		Type: "tool", ToolName: "sub_agent",
+		ToolInput:  `{"task":"深挖问题","subagent_type":"explorer"}`,
+		ToolOutput: "sub-agent sub-7 dispatched in background. …",
+		SubAgentID: "sub-7",
+		SubTrace: []session.Line{
+			{Type: "user", Content: "深挖问题"},
+			{Type: "assistant", Content: "", Thinking: "先看目录结构"},
+			{Type: "tool", ToolName: "grep", ToolInput: `{"pattern":"bug"}`, ToolOutput: "a.go:10"},
+		},
+	})
+	model.appendLine(session.Line{
+		Type: "tool", ToolName: "task_output",
+		ToolInput:  `{"task_id":"sub-7"}`,
+		ToolOutput: "task sub-7 completed:\n完整报告",
+	})
+	model.renderLines()
+	model.toggleSubPane("sub-7")
+	pane := model.subPanes["sub-7"]
+	if pane == nil {
+		t.Fatal("pane should open")
+	}
+	if len(pane.lines) != 3 {
+		t.Fatalf("pane should replay the full trail, got %+v", pane.lines)
+	}
+	if pane.lines[1].Thinking != "先看目录结构" {
+		t.Fatalf("thinking node not restored: %+v", pane.lines[1])
+	}
+	if pane.lines[2].ToolName != "grep" || pane.lines[2].ToolOutput != "a.go:10" {
+		t.Fatalf("tool node not restored: %+v", pane.lines[2])
+	}
+	// 渲染层应把还原的节点真正画出来（思考块 + 工具卡；工具卡折叠态显示
+	// 动词摘要与行数提示，展开才见输出）。
+	content := renderConversation(pane.view(80))
+	if !strings.Contains(content, "先看目录结构") || !strings.Contains(content, "搜索") {
+		t.Fatalf("restored nodes not rendered:\n%s", content)
+	}
+}
