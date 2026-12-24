@@ -2,6 +2,7 @@ package tui
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"time"
 
@@ -10,9 +11,28 @@ import (
 	"github.com/charmbracelet/glamour/styles"
 	"github.com/charmbracelet/lipgloss"
 
-	"litecode/internal/session"
-	"litecode/pkg/uikit"
+	"tinycode/internal/session"
+	"tinycode/pkg/uikit"
 )
+
+// pastedBlockRe matches inline pasted-text blocks stored in a user line so the
+// conversation can show a compact marker instead of the full pasted content.
+var pastedBlockRe = regexp.MustCompile(`(?s)\[Pasted text #(\d+) \+(\d+) lines\]\n.*?\n\[/Pasted text #\d+\]`)
+
+func compactPastedBlocks(s string) string {
+	return pastedBlockRe.ReplaceAllString(s, "[Pasted text #$1 +$2 lines]")
+}
+
+// imageMarkerName normalizes saved/new image names to "Image #N" for display.
+func imageMarkerName(name string) string {
+	if name == "" {
+		return "Image"
+	}
+	if strings.HasPrefix(name, "图片") {
+		return "Image" + strings.TrimPrefix(name, "图片")
+	}
+	return name
+}
 
 // mdState is a per-conversation markdown renderer with a content cache.
 // Session history is immutable, so repaints hit the cache instead of
@@ -213,7 +233,15 @@ func renderConversation(v convView) string {
 		case "user":
 			separator()
 			userStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("15")).PaddingLeft(2)
-			appendContent(userMark + " " + userStyle.Render(line.Content))
+			userText := compactPastedBlocks(line.Content)
+			if len(line.Images) > 0 {
+				markers := make([]string, 0, len(line.Images))
+				for _, img := range line.Images {
+					markers = append(markers, "["+imageMarkerName(img.Name)+"]")
+				}
+				userText = strings.TrimSpace(userText + " " + strings.Join(markers, " "))
+			}
+			appendContent(userMark + " " + userStyle.Render(userText))
 		case "assistant":
 			contentWidth := max(20, vw-4)
 			assistantStyle := lipgloss.NewStyle().PaddingLeft(2).Width(contentWidth)
@@ -269,23 +297,18 @@ func renderConversation(v convView) string {
 				card.Elapsed = badge.elapsed
 			}
 			view := card.View()
-			// File tool cards split the header row into two click zones: the
-			// filename zone opens the floating viewer, the rest toggles the
-			// in-place expansion (expanded body rows always toggle).
+			// File tool cards are single-row and open the floating viewer on
+			// the right; any click on the card goes to that viewer.
 			target := toggleLine{kind: "tool", lineIndex: i}
 			switch {
 			case v.subAgentLines[i] != "":
 				target = toggleLine{kind: "subagent", lineIndex: i, paneID: v.subAgentLines[i]}
 			case fileView:
-				target = toggleLine{kind: "fileview", lineIndex: i, splitX: card.headerSplitWidth()}
+				target = toggleLine{kind: "fileview", lineIndex: i}
 			}
 			if v.targets != nil {
 				for r := 0; r < rowsOf(view); r++ {
-					t := target
-					if fileView && r > 0 {
-						t = toggleLine{kind: "tool", lineIndex: i}
-					}
-					v.targets[contentRowNo+r] = t
+					v.targets[contentRowNo+r] = target
 				}
 			}
 			appendContent(view)

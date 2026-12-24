@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -28,8 +29,20 @@ type Line struct {
 	// SubTrace snapshots the sub-agent run's full node trail (task, thinking,
 	// tool calls, report) onto the dispatch line, so a reloaded session can
 	// replay every step instead of only the final report. Never fed to the LLM.
-	SubTrace  []Line    `json:"sub_trace,omitempty"`
-	Timestamp time.Time `json:"timestamp"`
+	SubTrace []Line `json:"sub_trace,omitempty"`
+	// Images are attachments (clipboard-pasted images) carried by a user line.
+	Images    []ImageAttachment `json:"images,omitempty"`
+	Timestamp time.Time         `json:"timestamp"`
+}
+
+// ImageAttachment describes an image attached to a user message. Path points
+// to the saved file; Data holds base64 bytes when the message is sent to the
+// model (hydrated on demand from Path after a session reload).
+type ImageAttachment struct {
+	Name      string `json:"name,omitempty"`
+	MediaType string `json:"media_type,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Data      string `json:"data,omitempty"`
 }
 
 // Session represents a single conversation session.
@@ -54,7 +67,7 @@ type Manager struct {
 
 // NewManager creates a session manager at the given root directory.
 func NewManager(root string) *Manager {
-	return &Manager{root: filepath.Join(root, ".litecode", "history")}
+	return &Manager{root: filepath.Join(root, ".tinycode", "history")}
 }
 
 // Current returns the current active session.
@@ -441,6 +454,20 @@ func (m *Manager) LastLines(n int) []Line {
 	return m.currentLines[len(m.currentLines)-n:]
 }
 
+// hydrateImage fills base64 Data from the saved file when a reloaded session
+// line only carries the path.
+func hydrateImage(img ImageAttachment) ImageAttachment {
+	if img.Data != "" || img.Path == "" {
+		return img
+	}
+	data, err := os.ReadFile(img.Path)
+	if err != nil {
+		return img
+	}
+	img.Data = base64.StdEncoding.EncodeToString(data)
+	return img
+}
+
 // State is kept for compatibility with existing code.
 type State struct {
 	Messages    []Message
@@ -470,6 +497,7 @@ type Message struct {
 	Role       string
 	Content    string            // text content
 	Thinking   string            // thinking content
+	Images     []ImageAttachment // image attachments on user messages
 	ToolCalls  []ToolCallRecord  // assistant message with tool calls
 	ToolResult *ToolResultRecord // tool_result message
 	CreatedAt  time.Time
@@ -495,11 +523,22 @@ type ToolResultRecord struct {
 // result blocks, and system/slash notes as quoted lines.
 func ExportMarkdown(lines []Line) string {
 	var b strings.Builder
-	b.WriteString("# litecode 会话导出\n\n")
+	b.WriteString("# tinycode 会话导出\n\n")
 	for _, line := range lines {
 		switch line.Type {
 		case "user":
 			b.WriteString("## ❯ 用户\n\n" + strings.TrimSpace(line.Content) + "\n\n")
+			if len(line.Images) > 0 {
+				names := make([]string, 0, len(line.Images))
+				for _, img := range line.Images {
+					if img.Name != "" {
+						names = append(names, img.Name)
+					} else {
+						names = append(names, img.Path)
+					}
+				}
+				b.WriteString("（附图: " + strings.Join(names, ", ") + "）\n\n")
+			}
 		case "assistant":
 			if line.Thinking != "" {
 				b.WriteString("<details><summary>思考</summary>\n\n" + strings.TrimSpace(line.Thinking) + "\n\n</details>\n\n")
@@ -533,6 +572,12 @@ func NewState(mode, model, workspace string) *State {
 
 func (s *State) Append(role, content string) {
 	s.Messages = append(s.Messages, Message{Role: role, Content: content, CreatedAt: time.Now()})
+	s.UpdatedAt = time.Now()
+}
+
+// AppendWithImages appends a message carrying image attachments.
+func (s *State) AppendWithImages(role, content string, images []ImageAttachment) {
+	s.Messages = append(s.Messages, Message{Role: role, Content: content, Images: images, CreatedAt: time.Now()})
 	s.UpdatedAt = time.Now()
 }
 
@@ -581,7 +626,11 @@ func LinesToMessages(lines []Line) []Message {
 		line := lines[i]
 		switch line.Type {
 		case "user":
-			messages = append(messages, Message{Role: "user", Content: line.Content, CreatedAt: line.Timestamp})
+			var images []ImageAttachment
+			for _, img := range line.Images {
+				images = append(images, hydrateImage(img))
+			}
+			messages = append(messages, Message{Role: "user", Content: line.Content, Images: images, CreatedAt: line.Timestamp})
 			i++
 		case "assistant":
 			content := line.Content
@@ -677,7 +726,7 @@ func (st *Store) Save(state *State) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Join(st.root, ".litecode", "state"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(st.root, ".tinycode", "state"), 0o755); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
 
@@ -687,8 +736,8 @@ func (st *Store) Save(state *State) error {
 	}
 
 	timestamp := time.Now().Format("20060102-150405")
-	snapshotPath := filepath.Join(st.root, ".litecode", "state", timestamp+".json")
-	latestPath := filepath.Join(st.root, ".litecode", "state", "latest.json")
+	snapshotPath := filepath.Join(st.root, ".tinycode", "state", timestamp+".json")
+	latestPath := filepath.Join(st.root, ".tinycode", "state", "latest.json")
 	if err := os.WriteFile(snapshotPath, append(data, '\n'), 0o644); err != nil {
 		return fmt.Errorf("write snapshot: %w", err)
 	}

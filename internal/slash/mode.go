@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"litecode/internal/safety"
+	"tinycode/internal/safety"
 )
 
 var modeSuggestions = []Suggestion{

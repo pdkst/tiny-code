@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"litecode/internal/config"
+	"tinycode/internal/config"
 )
 
 // ToolDef is the provider-agnostic tool definition for LLM API requests.
@@ -27,6 +27,9 @@ type ContentBlock struct {
 	Input   string `json:"input,omitempty"`    // for type="tool_use" — JSON string
 	Content string `json:"content,omitempty"`  // for type="tool_result"
 	IsError bool   `json:"is_error,omitempty"` // for type="tool_result"
+	// for type="image": base64 image payload and its MIME type.
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
 }
 
 // Message represents a conversation message with optional rich content blocks.

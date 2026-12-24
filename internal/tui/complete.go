@@ -7,7 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"litecode/internal/slash"
+	"tinycode/internal/skill"
+	"tinycode/internal/slash"
 )
 
 // Completion popup: slash commands plus Claude-Code-style @file mentions.
@@ -18,6 +19,16 @@ import (
 // typed), so suggestions always target the mention under the cursor.
 var fileMentionRe = regexp.MustCompile(`(?:^|\s)@([^\s@]*)$`)
 
+// skillMentionRe matches a trailing $token / ¥token in the input: both symbols
+// open the skill dropdown (¥ is what Shift+4 produces under a Chinese IME).
+var skillMentionRe = regexp.MustCompile(`(?:^|\s)([$¥])([^\s$¥]*)$`)
+
+// skillIndex caches discovered skills for the $/¥ mention popup.
+type skillIndex struct {
+	skills   []skill.Skill
+	cachedAt time.Time
+}
+
 // fileIndex caches a workspace file walk for the mention popup.
 type fileIndex struct {
 	entries  []string
@@ -26,7 +37,7 @@ type fileIndex struct {
 
 // excludedIndexDirs are skipped while walking (VCS, build output, deps).
 var excludedIndexDirs = map[string]bool{
-	".git": true, ".litecode": true, "node_modules": true,
+	".git": true, ".tinycode": true, "node_modules": true,
 	"dist": true, "build": true, "vendor": true, ".idea": true,
 	"target": true, "__pycache__": true,
 }
@@ -112,6 +123,54 @@ func (m *Model) workspaceFiles() []string {
 	return idx.entries
 }
 
+// availableSkills returns the discovered project/user skills (5s cache).
+func (m *Model) availableSkills() []skill.Skill {
+	if m.skillIdx != nil && time.Since(m.skillIdx.cachedAt) < 5*time.Second {
+		return m.skillIdx.skills
+	}
+	idx := &skillIndex{skills: skill.Discover(m.state.Workspace), cachedAt: time.Now()}
+	m.skillIdx = idx
+	return idx.skills
+}
+
+// skillSuggestions returns skills matching the trailing $/¥ token. The bool
+// reports whether the input ends in a skill trigger at all.
+func (m *Model) skillSuggestions(input string) ([]slash.Suggestion, bool) {
+	match := skillMentionRe.FindStringSubmatch(input)
+	if match == nil {
+		return nil, false
+	}
+	token := strings.ToLower(match[2])
+	skills := m.availableSkills()
+	suggestions := make([]slash.Suggestion, 0, len(skills))
+	for _, s := range skills {
+		if token != "" && !strings.Contains(strings.ToLower(s.Name), token) {
+			continue
+		}
+		desc := s.Description
+		if desc == "" {
+			desc = "skill · " + s.Source
+		}
+		suggestions = append(suggestions, slash.Suggestion{
+			Value:       s.Name,
+			Display:     "$" + s.Name,
+			Description: desc,
+		})
+	}
+	return suggestions, true
+}
+
+// replaceLastSkillMention swaps the trailing $token / ¥token for the symbol
+// plus the skill name and a trailing space (preserving which symbol was typed).
+func replaceLastSkillMention(input, name string) string {
+	loc := skillMentionRe.FindStringSubmatchIndex(input)
+	if loc == nil {
+		return input
+	}
+	// loc[2]:loc[3] is the trigger symbol group ($ or ¥).
+	return input[:loc[2]] + input[loc[2]:loc[3]] + name + " "
+}
+
 // replaceLastMention swaps the trailing @token for @path + a space.
 func replaceLastMention(input, path string) string {
 	loc := fileMentionRe.FindStringSubmatchIndex(input)
@@ -140,6 +199,15 @@ func (m *Model) refreshCompletion() {
 			return
 		}
 		m.completionKind = "file"
+		m.setSuggestions(suggestions)
+		return
+	}
+	if suggestions, ok := m.skillSuggestions(currentInput); ok {
+		if len(suggestions) == 0 {
+			m.closeSlashCompletion()
+			return
+		}
+		m.completionKind = "skill"
 		m.setSuggestions(suggestions)
 		return
 	}
@@ -184,7 +252,22 @@ func (m *Model) applyCurrentSuggestion() {
 		m.refreshCompletion()
 		return
 	}
-	m.input.SetValue(slash.ApplySuggestion(m.input.Value(), m.slashSuggestions[m.slashIndex]))
+	if m.completionKind == "skill" {
+		name := m.slashSuggestions[m.slashIndex].Value
+		m.input.SetValue(replaceLastSkillMention(m.input.Value(), name))
+		m.input.CursorEnd()
+		m.refreshCompletion()
+		return
+	}
+	suggestion := m.slashSuggestions[m.slashIndex]
+	applied := slash.ApplySuggestion(m.input.Value(), suggestion)
+	m.input.SetValue(applied)
 	m.input.CursorEnd()
+	// A command that was fully filled in closes the popup so the next Enter
+	// runs it; typing arguments reopens completion via refreshCompletion.
+	if strings.HasPrefix(suggestion.Value, "/") && strings.TrimSpace(applied) == suggestion.Value {
+		m.closeSlashCompletion()
+		return
+	}
 	m.refreshCompletion()
 }

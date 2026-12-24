@@ -7,7 +7,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
-	"litecode/pkg/uikit"
+	"tinycode/pkg/uikit"
 )
 
 // 工具卡/文件卡的 TUI 适配层：会话行在这里翻译成 uikit 的通用组件入参
@@ -29,17 +29,16 @@ type toolCard struct {
 	Elapsed time.Duration
 	// Replay marks a sub_agent run whose replay pane opens on click.
 	Replay bool
-	// FileView marks a read/write/edit card: the header shows the filename
-	// plus a line count or +/- diffstat, the filename zone opens the floating
-	// file viewer, and clicking the rest of the card expands/collapses the
-	// output in place like any other tool.
+	// FileView marks a read/write/edit card: collapsed to a single row with
+	// the filename plus a line count or +/- diffstat; clicking the card opens
+	// the diff/content in the floating file viewer docked on the right.
 	FileView bool
 	// Frame 驱动运行中卡片的 spinner/呼吸色动画（来自 renderTick 计数）。
 	Frame int
 	Width int
 }
 
-// ui 把会话行翻译为 uikit.ToolCard（View 与 SplitWidth 共用一份入参）。
+// ui 把会话行翻译为 uikit.ToolCard。
 func (c toolCard) ui() uikit.ToolCard {
 	meta := uikit.ToolMetaFor(c.Name)
 	state := uikit.StateOK
@@ -74,7 +73,7 @@ func (c toolCard) ui() uikit.ToolCard {
 		Duration: duration,
 		State:    state,
 		Frame:    c.Frame,
-		Expanded: c.Expanded,
+		Expanded: c.Expanded && !c.FileView,
 		Hint:     hint,
 		Stats:    c.stats(),
 		Boxed:    c.Name == "sub_agent",
@@ -84,16 +83,6 @@ func (c toolCard) ui() uikit.ToolCard {
 
 // View 渲染整卡。
 func (c toolCard) View() string { return c.ui().View() }
-
-// headerSplitWidth reports the display width of the header's filename zone.
-// For file tool cards this zone is the floating-viewer click target; the rest
-// of the row toggles inline expansion. -1 for cards without a split.
-func (c toolCard) headerSplitWidth() int {
-	if !c.FileView {
-		return -1
-	}
-	return c.ui().SplitWidth()
-}
 
 // stats 是折叠头部右缘的统计（文件卡专属）：读取显示行数、写入/编辑显示
 // ±diffstat；其余工具交给 uikit 的行数提示。

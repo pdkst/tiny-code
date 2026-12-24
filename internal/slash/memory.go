@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"litecode/internal/agentsmd"
+	"tinycode/internal/agentsmd"
 )
 
 // MemoryCommand inspects the AGENTS.md files loaded into the system prompt.

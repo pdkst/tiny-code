@@ -209,18 +209,27 @@ func TestStatBarProportional(t *testing.T) {
 	if strings.Count(bar, "█") != 10 {
 		t.Fatalf("stat bar should fill all cells: %q", bar)
 	}
-	// 8:2 → 绿 8 红 2：与 lipgloss 自身渲染结果比对，不依赖具体 ANSI 码。
-	g8 := lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render(strings.Repeat("█", 8))
+	// 8:2 → 黄绿 8 红 2：与 lipgloss 自身渲染结果比对，不依赖具体 ANSI 码。
+	g8 := lipgloss.NewStyle().Foreground(lipgloss.Color("154")).Render(strings.Repeat("█", 8))
 	r2 := lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render(strings.Repeat("█", 2))
 	if !strings.Contains(bar, g8) || !strings.Contains(bar, r2) {
-		t.Fatalf("stat bar should split 8 green / 2 red: %q", bar)
+		t.Fatalf("stat bar should split 8 yellow-green / 2 red: %q", bar)
 	}
 	if got := StatBar(6, 0, 0); strings.Count(got, "░") != 6 {
 		t.Fatalf("empty stat should render dim track: %q", got)
 	}
 	if one := StatBar(10, 1, 0); !strings.Contains(one,
-		lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Render(strings.Repeat("█", 10))) {
-		t.Fatalf("all-added stat should be full green: %q", one)
+		lipgloss.NewStyle().Foreground(lipgloss.Color("154")).Render(strings.Repeat("█", 10))) {
+		t.Fatalf("all-added stat should be full yellow-green: %q", one)
+	}
+}
+
+func TestStatBadgeColors(t *testing.T) {
+	badge := StatBadge(6, 0)
+	add := lipgloss.NewStyle().Foreground(lipgloss.Color("154")).Render("+6")
+	del := lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Render("−0")
+	if !strings.Contains(badge, add) || !strings.Contains(badge, del) {
+		t.Fatalf("StatBadge should color +N yellow-green and -N red: %q", badge)
 	}
 }
 
@@ -240,7 +249,7 @@ func TestDiffLineColorsByPrefix(t *testing.T) {
 // --- gradient ---
 
 func TestGradientPreservesWidth(t *testing.T) {
-	s := "litecode"
+	s := "tinycode"
 	g := Gradient(s, GradientTitle)
 	if Width(g) != len([]rune(s)) {
 		t.Fatalf("gradient width = %d, want %d", Width(g), len([]rune(s)))
@@ -343,9 +352,6 @@ func TestToolCardFailedAndBoxed(t *testing.T) {
 	v := boxed.View()
 	if !strings.Contains(v, "╭") || !strings.Contains(v, "◈ 子任务") {
 		t.Fatalf("boxed card should frame the header:\n%s", v)
-	}
-	if sw := boxed.SplitWidth(); sw != Width("◈ 子任务 scan") {
-		t.Fatalf("SplitWidth = %d, want left-core width", sw)
 	}
 }
 
@@ -450,16 +456,109 @@ func TestStatusBarFillsGapAndDropsRight(t *testing.T) {
 
 func TestBannerRendersTitleAndTips(t *testing.T) {
 	view := Banner{
-		Title: "✦ litecode", Version: "v1.0",
+		Title: "✦ tinycode", Version: "v1.0",
 		Subtitle: "coder · gpt-x",
 		Items:    []MenuItem{{"/help", "命令"}, {"@path", "引用"}},
 	}.View()
-	for _, want := range []string{"✦ litecode", "v1.0", "coder · gpt-x", "/help", "命令"} {
+	for _, want := range []string{"✦ tinycode", "v1.0", "coder · gpt-x", "/help", "命令"} {
 		if !strings.Contains(plain(view), want) {
 			t.Fatalf("banner missing %q:\n%s", want, view)
 		}
 	}
 	if !strings.Contains(view, "\x1b[") {
 		t.Fatal("banner title should be gradient-styled")
+	}
+}
+
+// --- StartupPage ---
+
+func TestStartupPageRendersHeroPanelAndFooter(t *testing.T) {
+	page := StartupPage{
+		Logo:       []string{"▀█▀ █ █▄ █ █▄█ █▀▀ █▀█ █▀▄ █▀▀", " █  █ █ ▀█  █  █▄▄ █▄█ █▄▀ ███"},
+		Tagline:    "本地 AI 编码搭档",
+		Version:    "v0.2.0",
+		Meta:       []string{"✦ coder", "glm-5.3", "read", "⌂ ~/proj"},
+		PanelTitle: "快速开始",
+		Sections: []StartupSection{{Tips: []StartupTip{
+			{"/help", "查看全部命令"}, {"@路径", "引用文件"},
+			{"Shift+Tab", "切换权限模式"}, {"!命令", "执行 shell"},
+			{"Ctrl+T", "任务清单"}, {"/compact", "压缩上下文"},
+			{"/models", "切换模型"}, {"Esc", "中断 / 关闭"},
+		}}},
+		Footer: "输入你的任务开始 · Enter 发送",
+		Width:  100,
+		Height: 30,
+	}.View()
+	text := plain(page)
+	for _, want := range []string{
+		"▀█▀ █ █▄ █", "本地 AI 编码搭档 v0.2.0", "✦ coder", "glm-5.3",
+		"╭─ 快速开始", "/help", "查看全部命令", "Shift+Tab", "压缩上下文",
+		"输入你的任务开始",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("startup page missing %q:\n%s", want, text)
+		}
+	}
+	if !strings.Contains(page, "\x1b[") {
+		t.Fatal("startup page logo should be gradient-styled")
+	}
+	rows := strings.Split(page, "\n")
+	if len(rows) > 30 {
+		t.Fatalf("startup page exceeds height: %d rows", len(rows))
+	}
+	for i, l := range rows {
+		if Width(l) > 100 {
+			t.Fatalf("row %d wider than page: %d > 100: %q", i, Width(l), plain(l))
+		}
+	}
+	if strings.TrimSpace(plain(rows[0])) != "" {
+		t.Fatalf("startup page should be vertically centered, first row = %q", plain(rows[0]))
+	}
+	// 提示面板整体水平居中：边框左侧留白应大于 0 且左右对称。
+	panelRow := -1
+	for i, l := range rows {
+		if strings.Contains(plain(l), "╭─ 快速开始") {
+			panelRow = i
+			break
+		}
+	}
+	if panelRow < 0 {
+		t.Fatal("startup page panel not found")
+	}
+	pl := plain(rows[panelRow])
+	left := len(pl) - len(strings.TrimLeft(pl, " "))
+	right := 100 - Width(pl)
+	if left <= 0 || left-right > 1 || right-left > 1 {
+		t.Fatalf("panel should be horizontally centered: left=%d right=%d row=%q", left, right, pl)
+	}
+}
+
+func TestStartupPageNarrowFallsBackToSingleColumn(t *testing.T) {
+	page := StartupPage{
+		Tagline:    "本地 AI 编码搭档",
+		PanelTitle: "快速开始",
+		Sections: []StartupSection{{Tips: []StartupTip{
+			{"/help", "查看全部命令"},
+			{"Shift+Tab", "切换权限模式"},
+			{"Ctrl+T", "任务清单"},
+			{"Esc", "中断 / 关闭"},
+		}}},
+		Footer: "输入你的任务开始",
+		Width:  44,
+	}.View()
+	for i, l := range strings.Split(page, "\n") {
+		if Width(l) > 44 {
+			t.Fatalf("narrow row %d overflows: %d > 44: %q", i, Width(l), plain(l))
+		}
+	}
+	text := plain(page)
+	// 单列时第二个条目应排在第一条之后的新行，而不是同行并排。
+	helpRow := strings.Index(text, "/help")
+	shiftRow := strings.Index(text, "Shift+Tab")
+	if helpRow < 0 || shiftRow < 0 {
+		t.Fatalf("tips missing:\n%s", text)
+	}
+	if strings.Contains(text[helpRow:shiftRow], "/help") && strings.Count(text[helpRow:shiftRow], "\n") == 0 {
+		t.Fatalf("narrow layout should stack tips vertically:\n%s", text)
 	}
 }

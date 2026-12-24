@@ -33,9 +33,9 @@ var helpGroups = []struct {
 	names []string
 }{
 	{"会话", []string{"/new", "/session", "/rename", "/clear", "/compact"}},
-	{"模型与模式", []string{"/model", "/provider", "/agent", "/mode"}},
+	{"模型与模式", []string{"/model", "/models", "/provider", "/agent", "/mode"}},
 	{"状态与信息", []string{"/status", "/context", "/cost", "/tools", "/todos", "/help"}},
-	{"扩展与项目", []string{"/skill", "/mcp", "/init", "/memory"}},
+	{"扩展与项目", []string{"/skill", "/mcp", "/init", "/memory", "/memories"}},
 	{"其他", []string{"/mouse", "/exit"}},
 }
 
@@ -99,6 +99,6 @@ func helpOutput() string {
   Shift+Tab 切换权限模式 · Esc 中断/关闭浮层 · 双击 Esc 清空输入
   空输入 ↑/↓ 翻输入历史 · Ctrl+T 任务清单 · Ctrl+L 重绘 · Ctrl+C 退出
 输入前缀
-  / 命令菜单 · @ 引用文件 · ! 直接执行 shell`)
+  / 命令菜单 · @ 引用文件 · $/¥ 引用技能 · ! 直接执行 shell`)
 	return b.String()
 }

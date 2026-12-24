@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"litecode/internal/safety"
+	"tinycode/internal/safety"
 )
 
 func newWriteFixture(t *testing.T) *FileTool {

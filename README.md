@@ -1,10 +1,10 @@
-# litecode
+# tinycode
 
 一个使用 Go 编写的本地 TUI 代码助手，基于 Bubble Tea 框架：
 
 - Bubble Tea TUI 入口（非 TTY 自动回退 line mode）
 - Anthropic / OpenAI HTTP provider 封装（含 token 用量解析）
-- 会话持久化到 `.litecode/`
+- 会话持久化到 `.tinycode/`
 - 权限模式：`read` / `write` / `plan` / `bypass`，`Shift+Tab` 切换
 - 工具集：文件读写编辑、grep/glob 搜索、shell、web_fetch、todo_write
 - **sub_agent 子任务**：默认后台异步派发，可并发；`subagent_type` 在 agent 类型池中选人执行（Claude Code 风格）
@@ -12,8 +12,9 @@
 - AGENTS.md 工作区指令（项目级 + 用户全局），`/init` 生成、`/memory` 查看
 - `/compact` 会话压缩；`/context` `/cost` 用量查看
 - Skill：`SKILL.md` 自动发现；MCP：stdio / streamable HTTP
-- 自定义命令：`.litecode/commands/*.md` 提示词模板（`$ARGUMENTS`）
-- `@文件` 引用补全并自动注入内容；`!` 直接执行 shell
+- 自定义命令：`.tinycode/commands/*.md` 提示词模板（`$ARGUMENTS`）
+- `@文件` 引用补全并自动注入内容；`$技能`（或 `¥技能`）引用技能补全；`!` 直接执行 shell
+- `Ctrl+V` 粘贴剪贴板图片（视觉模型）或文本，作为行内彩色占位符插入输入框，左右光标与删除按单个元素处理
 - 消息队列（忙碌时输入自动排队）、输入历史（空输入 ↑/↓）、`Ctrl+T` 任务清单
 
 ## 配置
@@ -37,25 +38,25 @@ cp configs/config.example.json configs/config.json
 
 也支持环境变量覆盖：
 
-- `LITECODE_PROVIDER_TYPE`
-- `LITECODE_BASE_URL`
-- `LITECODE_API_KEY`
-- `LITECODE_MODEL`
-- `LITECODE_MODE`
-- `LITECODE_WORKSPACE_ROOT`
+- `TC_PROVIDER_TYPE`
+- `TC_BASE_URL`
+- `TC_API_KEY`
+- `TC_MODEL`
+- `TC_MODE`
+- `TC_WORKSPACE_ROOT`
 
 ## 启动
 
 TTY 环境启动：
 
 ```bash
-go run ./cmd/litecode --config configs/config.json
+go run ./cmd/tc --config configs/config.json
 ```
 
 如果当前环境没有可用 TTY，会自动进入 line mode，适合管道或脚本验证：
 
 ```bash
-printf '/mode write\n@write .litecode/demo.txt|hello\ny\n/exit\n' | go run ./cmd/litecode --config configs/config.json
+printf '/mode write\n@write .tinycode/demo.txt|hello\ny\n/exit\n' | go run ./cmd/tc --config configs/config.json
 ```
 
 ## Slash Commands
@@ -90,7 +91,7 @@ printf '/mode write\n@write .litecode/demo.txt|hello\ny\n/exit\n' | go run ./cmd
 
 ### 自定义命令
 
-在 `<项目>/.litecode/commands/*.md` 或 `~/.litecode/commands/*.md`（项目同名覆盖）放置提示词模板：
+在 `<项目>/.tinycode/commands/*.md` 或 `~/.tinycode/commands/*.md`（项目同名覆盖）放置提示词模板：
 
 ```markdown
 ---
@@ -110,7 +111,10 @@ description: 审查指定文件的正确性
 | `Esc` `Esc` | 双击清空输入框 |
 | `↑`/`↓`（空输入） | 翻输入历史；有内容时滚动会话 |
 | `PgUp`/`PgDn` | 翻页滚动 |
-| `Tab` | 接受补全（命令、@文件、模式值） |
+| `Tab` | 接受补全（命令、@文件、$技能、模式值） |
+| `Enter`（补全弹窗打开时） | 只把选中项写入输入框，不提交；再按 `Enter` 才发送/执行 |
+| `Ctrl+V` | 粘贴剪贴板图片或文本（显示为 `[Image #N]` / `[Pasted text #N +M lines]` 附件） |
+| `Backspace`（空输入） | 删除最后一个附件 |
 | `Ctrl+T` | 打开/关闭任务清单浮层 |
 | `Ctrl+L` | 强制重绘 |
 | `Ctrl+C` | 退出 |
@@ -121,9 +125,9 @@ description: 审查指定文件的正确性
 
 Agent 人设与 subagent 类型共用一个定义池，三个来源合并（同名后者覆盖前者）：
 
-1. `~/.litecode/agents.json`（JSON 数组，存量格式）
-2. `~/.litecode/agents/*.md`（用户级）
-3. `<项目>/.litecode/agents/*.md`（项目级）
+1. `~/.tinycode/agents.json`（JSON 数组，存量格式）
+2. `~/.tinycode/agents/*.md`（用户级）
+3. `<项目>/.tinycode/agents/*.md`（项目级）
 
 Markdown 定义格式：
 
@@ -146,10 +150,10 @@ You are a code-exploration specialist...
 
 ## AGENTS.md
 
-litecode 支持 AGENTS.md 工作区指令文件，两处可选位置都会加载并注入系统提示：
+tinycode 支持 AGENTS.md 工作区指令文件，两处可选位置都会加载并注入系统提示：
 
 - `<项目根>/AGENTS.md` — 项目级约定（建议提交到仓库）
-- `~/.litecode/AGENTS.md` — 用户全局指令
+- `~/.tinycode/AGENTS.md` — 用户全局指令
 
 - 每轮对话前重新读取，修改后无需重启即生效
 - `/init` 让模型分析代码库后写入项目级 AGENTS.md；文件已存在时会改进它。需要 `write` 模式
@@ -157,7 +161,7 @@ litecode 支持 AGENTS.md 工作区指令文件，两处可选位置都会加载
 
 ## Skills
 
-在项目 `.litecode/skills/<name>/SKILL.md` 或用户 `~/.litecode/skills/<name>/SKILL.md` 放置技能定义（项目级同名覆盖用户级）：
+在项目 `.agents/skills/<name>/SKILL.md`、`.tinycode/skills/<name>/SKILL.md` 或用户 `~/.agents/skills/<name>/SKILL.md`、`~/.tinycode/skills/<name>/SKILL.md` 放置技能定义（项目级覆盖用户级，同级 `.tinycode` 覆盖 `.agents`）：
 
 ```markdown
 ---
@@ -173,7 +177,7 @@ Instructions the model follows when this skill matches the task...
 
 ## MCP
 
-MCP 服务器配置放在 `~/.litecode/mcp.json`（用户级）和 `.litecode/mcp.json`（项目级，同名覆盖），支持 `{"mcpServers": {...}}` 包裹格式或裸对象格式：
+MCP 服务器配置放在 `~/.tinycode/mcp.json`（用户级）和 `.tinycode/mcp.json`（项目级，同名覆盖），支持 `{"mcpServers": {...}}` 包裹格式或裸对象格式：
 
 ```json
 {
@@ -206,6 +210,8 @@ MCP 服务器配置放在 `~/.litecode/mcp.json`（用户级）和 `.litecode/mc
 - `@write path|content` / `@edit path|old|new` — 生成 diff 预览，`y/n` 确认落盘
 - `@subagent task` — 手动派发子任务
 - `@文件路径` — **文件引用**：输入时自动补全（Tab/↑↓ 选择），发送后文件内容自动注入消息上下文（最多 8 个，每个截断至 400 行/16KB）
+- `$技能名` / `¥技能名` — **技能引用**：输入时下拉补全，发送后技能正文注入消息上下文（最多 4 个）
+- `Ctrl+V` — **图片/文本粘贴**：剪贴板图片保存到 `.tinycode/attachments/` 并随消息发给支持视觉的模型（最多 4 张，每张 ≤10MB）；任何粘贴文本显示为 `[Pasted text #N +M lines]` 附件并随消息一起发送；`$技能名` 与粘贴附件以特殊颜色内嵌在输入框中，左右光标移动与删除均按单个元素处理
 - `!command` — 直接执行 shell（如 `!git status`）
 
 - `/mode` 同步更新本地工具的权限模式

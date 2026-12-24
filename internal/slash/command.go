@@ -31,6 +31,12 @@ const (
 	// ActionCopyLastReply copies the latest assistant reply to the system
 	// clipboard (/copy).
 	ActionCopyLastReply
+	// ActionShowEndpointModels makes the TUI fetch the provider /models
+	// endpoint and open the live model picker overlay (/models).
+	ActionShowEndpointModels
+	// ActionSaveEndpointModels makes the TUI fetch the provider /models
+	// endpoint and merge the result into models.json (/models save).
+	ActionSaveEndpointModels
 )
 
 // EffectContext provides methods for commands to interact with TUI.

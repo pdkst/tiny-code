@@ -10,8 +10,8 @@ import (
 // diff 渲染：统一的 +/- 行配色与 ± 统计，工具卡、文件卡、变更卡共用。
 
 const (
-	statAddedColor   = lipgloss.Color("10")
-	statDeletedColor = lipgloss.Color("9")
+	statAddedColor   = lipgloss.Color("154") // 黄绿：新增
+	statDeletedColor = lipgloss.Color("9")   // 红：删除
 	diffAddBg        = lipgloss.Color("22")
 	diffDelBg        = lipgloss.Color("52")
 )

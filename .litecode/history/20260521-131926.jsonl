@@ -1,4 +1,0 @@
-{"type":"session_meta","content":"hello","tool_name":"plan","tool_output":"claude-sonnet-4-5","duration":"","failed":false,"timestamp":"2026-05-21T13:19:26.154144+08:00"}
-{"type":"system","content":"new session created","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:19:26.154152+08:00"}
-{"type":"user","content":"hello","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:37:23.450755+08:00"}
-{"type":"error","content":"api_key not configured - set it in ~/.tinycode/keys.json or env TINY_CODE_API_KEY","tool_name":"","tool_output":"","duration":"","failed":false,"timestamp":"2026-05-21T13:37:23.451735+08:00"}

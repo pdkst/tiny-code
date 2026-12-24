@@ -7,7 +7,7 @@ import (
 	"syscall"
 	"time"
 
-	"litecode/internal/safety"
+	"tinycode/internal/safety"
 )
 
 type ShellResult struct {

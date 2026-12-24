@@ -7,17 +7,18 @@ import (
 	"path/filepath"
 	"strings"
 
-	"litecode/internal/agent"
-	"litecode/internal/agentsmd"
-	"litecode/internal/config"
-	"litecode/internal/llm"
-	"litecode/internal/logger"
-	"litecode/internal/mcp"
-	"litecode/internal/safety"
-	"litecode/internal/session"
-	"litecode/internal/skill"
-	"litecode/internal/slash"
-	"litecode/internal/tools"
+	"tinycode/internal/agent"
+	"tinycode/internal/agentsmd"
+	"tinycode/internal/config"
+	"tinycode/internal/llm"
+	"tinycode/internal/logger"
+	"tinycode/internal/mcp"
+	"tinycode/internal/memory"
+	"tinycode/internal/safety"
+	"tinycode/internal/session"
+	"tinycode/internal/skill"
+	"tinycode/internal/slash"
+	"tinycode/internal/tools"
 )
 
 type Runtime struct {
@@ -27,13 +28,18 @@ type Runtime struct {
 	Store   *session.Store
 	Manager *session.Manager
 	Agent   *agent.Agent
-	Files   *tools.FileTool
-	Shell   *tools.ShellTool
-	Checker *safety.Checker
-	MCP     *mcp.Manager
-	Todos   *tools.TodoStore
+	// Registry exposes the live tool registry for inspection and tests.
+	Registry *tools.Registry
+	Files    *tools.FileTool
+	Shell    *tools.ShellTool
+	Checker  *safety.Checker
+	MCP      *mcp.Manager
+	Todos    *tools.TodoStore
 	// Skills re-discovers skills live so /skill and the agent see fresh data.
 	Skills func() []skill.Skill
+	// Memories re-scans memory entries live so the system prompt and
+	// /memories pick up saved/deleted entries without a restart.
+	Memories func() []memory.Memory
 }
 
 // Close releases runtime resources (MCP connections). Safe to call twice.
@@ -75,13 +81,18 @@ func Bootstrap(ctx context.Context, configPath string, overrides config.Override
 		registry.AddTool(&tools.SkillTool{Workspace: cfg.Workspace.Root, Skills: skills})
 	}
 
+	// Memory: always registered (even with zero entries) so the model knows
+	// it can save the first fact; the system prompt indexes what exists.
+	memories := func() []memory.Memory { return memory.Discover(cfg.Workspace.Root) }
+	registry.AddTool(&tools.MemoryTool{Workspace: cfg.Workspace.Root})
+
 	// MCP: connect configured servers; failures are per-server and non-fatal.
 	mcpManager := mcp.NewManager(cfg.MCPServers, logr)
 	mcpManager.Start(ctx)
 	syncMCPTools(registry, mcpManager)
 	wireSlashProviders(cfg, mcpManager, registry, skills)
 	slash.SetWorkspaceProvider(func() string { return cfg.Workspace.Root })
-	// 自定义提示词命令（.litecode/commands/*.md，项目覆盖用户），启动扫描。
+	// 自定义提示词命令（.tinycode/commands/*.md，项目覆盖用户），启动扫描。
 	slash.LoadCustomCommands(cfg.Workspace.Root)
 	slash.SetTodosProvider(func() []slash.TodoEntry {
 		entries := make([]slash.TodoEntry, 0)
@@ -142,19 +153,7 @@ func Bootstrap(ctx context.Context, configPath string, overrides config.Override
 		Logger:    logr,
 		AgentDefs: func() []config.AgentDef { return cfg.AgentList() },
 		SystemPrompt: func() string {
-			prompt := cfg.AgentPrompt()
-			// Workspace instructions (AGENTS.md) are re-read per round so
-			// edits and /init take effect without a restart.
-			if section := agentsmd.Section(cfg.Workspace.Root); section != "" {
-				prompt = prompt + "\n\n" + section
-			}
-			if section := skill.PromptSection(skills()); section != "" {
-				prompt = prompt + "\n\n" + section
-			}
-			if section := agentTypesSection(cfg.AgentList()); section != "" {
-				prompt = prompt + "\n\n" + section
-			}
-			return prompt
+			return buildSystemPrompt(cfg, skills)
 		},
 		MaxTokens:   currentModel.MaxTokens,
 		Temperature: currentModel.Temperature,
@@ -162,7 +161,7 @@ func Bootstrap(ctx context.Context, configPath string, overrides config.Override
 	logr.Infof("runtime bootstrapped provider=%s model=%s workspace=%s skills=%d mcp_servers=%d",
 		cfg.Provider.Type, cfg.Model.Name, cfg.Workspace.Root, len(skills()), len(mcpManager.Status()))
 	_ = ctx
-	return &Runtime{Config: cfg, Logger: logr, Session: state, Store: store, Manager: manager, Agent: ag, Files: files, Shell: shell, Checker: checker, MCP: mcpManager, Todos: todos, Skills: skills}, nil
+	return &Runtime{Config: cfg, Logger: logr, Session: state, Store: store, Manager: manager, Agent: ag, Registry: registry, Files: files, Shell: shell, Checker: checker, MCP: mcpManager, Todos: todos, Skills: skills, Memories: memories}, nil
 }
 
 // syncMCPTools registers one adapter per discovered MCP tool plus the shared
@@ -275,6 +274,32 @@ func catalogPrompts(mcpManager *mcp.Manager, server string) []string {
 	return mcpManager.CatalogPrompts(server)
 }
 
+// buildSystemPrompt assembles the per-round system prompt: the active agent
+// persona plus the workspace instructions (AGENTS.md), skill listing, memory
+// index and sub-agent type catalog. Every section is re-read on each call so
+// file edits take effect without a restart. Extracted as a named function so
+// tests can assert the sections without a full Bootstrap.
+func buildSystemPrompt(cfg *config.Config, skills func() []skill.Skill) string {
+	prompt := cfg.AgentPrompt()
+	// Workspace instructions (AGENTS.md) are re-read per round so
+	// edits and /init take effect without a restart.
+	if section := agentsmd.Section(cfg.Workspace.Root); section != "" {
+		prompt = prompt + "\n\n" + section
+	}
+	if section := skill.PromptSection(skills()); section != "" {
+		prompt = prompt + "\n\n" + section
+	}
+	// Memory index is re-read per round, so saves and deletes take
+	// effect without a restart.
+	if section := memory.PromptSection(cfg.Workspace.Root); section != "" {
+		prompt = prompt + "\n\n" + section
+	}
+	if section := agentTypesSection(cfg.AgentList()); section != "" {
+		prompt = prompt + "\n\n" + section
+	}
+	return prompt
+}
+
 // agentTypesSection renders the system-prompt appendix listing the sub_agent
 // subagent_type catalog, so the model picks a fitting type when delegating.
 // Returns "" when the pool is empty.
@@ -296,10 +321,10 @@ func agentTypesSection(defs []config.AgentDef) string {
 
 func ensureRuntimeDirs(root string) error {
 	dirs := []string{
-		filepath.Join(root, ".litecode", "history"),
-		filepath.Join(root, ".litecode", "logs"),
-		filepath.Join(root, ".litecode", "cache"),
-		filepath.Join(root, ".litecode", "state"),
+		filepath.Join(root, ".tinycode", "history"),
+		filepath.Join(root, ".tinycode", "logs"),
+		filepath.Join(root, ".tinycode", "cache"),
+		filepath.Join(root, ".tinycode", "state"),
 	}
 	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0o755); err != nil {

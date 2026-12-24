@@ -1,4 +1,4 @@
-module litecode
+module tinycode
 
 go 1.26.2
 

@@ -7,8 +7,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"litecode/internal/agent"
-	"litecode/internal/session"
+	"tinycode/internal/agent"
+	"tinycode/internal/session"
 )
 
 func TestOverlayRightReplacesCoveredColumns(t *testing.T) {
@@ -78,33 +78,26 @@ func TestFileToolStats(t *testing.T) {
 	}
 }
 
-func TestFileToolCardCompactHeaderAndExpansion(t *testing.T) {
+func TestFileToolCardCompactHeader(t *testing.T) {
 	card := toolCard{
-		Name:     "write_file",
-		Input:    `{"path":"a.go","content":"x"}`,
+		Name:     "edit_file",
+		Input:    `{"path":"a.go"}`,
 		Output:   "--- a.go\n+++ a.go\n+1 x",
 		FileView: true,
 		Width:    60,
 	}
 	if view := card.View(); strings.Contains(view, "\n") {
-		t.Fatalf("collapsed file card must be a single row, got:\n%s", view)
+		t.Fatalf("file card must be a single row, got:\n%s", view)
 	} else if !strings.Contains(view, "a.go") || !strings.Contains(view, "+1") {
-		t.Fatalf("card missing filename or stats: %q", view)
+		t.Fatalf("file card missing filename or stats: %q", view)
+	} else if strings.Contains(view, "▸") {
+		t.Fatalf("file card should not show an expand chevron: %q", view)
 	}
-	// File cards still expand in place like any other tool.
+	// File cards never expand in place: the diff lives in the right viewer.
 	card.Expanded = true
 	view := card.View()
-	if strings.Count(view, "\n") < 1 {
-		t.Fatalf("expanded file card should show its body:\n%s", view)
-	}
-	if !strings.Contains(view, "+1 x") {
-		t.Fatalf("expanded card missing diff body:\n%s", view)
-	}
-	if card.headerSplitWidth() <= 0 {
-		t.Fatalf("file card should expose a filename split, got %d", card.headerSplitWidth())
-	}
-	if got := (toolCard{Name: "run_shell", Width: 60}).headerSplitWidth(); got != -1 {
-		t.Fatalf("non-file card should have no split, got %d", got)
+	if strings.Contains(view, "\n") || strings.Contains(view, "+1 x") {
+		t.Fatalf("file card should ignore inline expansion:\n%s", view)
 	}
 }
 
@@ -182,57 +175,47 @@ func TestFileToolClickOpensFloatingViewer(t *testing.T) {
 	}
 }
 
-// TestFileToolClickZones verifies the split click behavior on a file tool
-// card: the filename zone opens the floating viewer, the rest of the header
-// (and any expanded body row) toggles the in-place expansion.
-func TestFileToolClickZones(t *testing.T) {
+// TestFileEditClickOpensViewerAnywhere verifies that clicking anywhere on an
+// edit file card (filename, stats, or the far right) opens its edited content
+// in the right-side floating viewer instead of expanding in place.
+func TestFileEditClickOpensViewerAnywhere(t *testing.T) {
 	model := newTestModel(t)
 	updated, _ := model.Update(toolMsg{call: agent.ToolCall{
-		Name: "edit_file", Input: `{"path":"a.go"}`,
-		Output: "--- a.go\n+++ a.go\n-1 old\n+1 new", Succeeded: true,
+		Name: "edit_file", Input: `{"path":"OrderFacadeImpl.java"}`,
+		Output: "--- a/OrderFacadeImpl.java\n+++ b/OrderFacadeImpl.java\n-1 old\n+1 new", Succeeded: true,
 	}})
 	model = updated.(Model)
 	content := model.renderLines()
 	row := -1
-	split := -1
 	for i, l := range strings.Split(content, "\n") {
-		if strings.Contains(l, "编辑") {
+		if strings.Contains(l, "OrderFacadeImpl.java") {
 			row = i
 		}
 	}
 	if row < 0 {
 		t.Fatalf("file card not rendered:\n%s", content)
 	}
-	for _, tgt := range model.toggleTargets {
-		if tgt.kind == "fileview" {
-			split = tgt.splitX
-		}
+	if !strings.Contains(content, "+1") || !strings.Contains(content, "−1") {
+		t.Fatalf("file card should show +N/−M by default:\n%s", content)
 	}
-	if split <= 0 {
-		t.Fatalf("fileview target missing or split not set: %v", model.toggleTargets)
-	}
-	// Click right of the filename zone: inline expansion toggles.
-	updated, _ = model.Update(mouseClickAt(split+5, row+1))
+	// Click far right (on the stats) — still opens the viewer, never expands.
+	updated, _ = model.Update(mouseClickAt(55, row+1))
 	model = updated.(Model)
-	if !model.expandedTools[0] {
-		t.Fatal("clicking right of the filename should expand the card in place")
+	if model.fileView == nil || model.fileView.path != "OrderFacadeImpl.java" {
+		t.Fatalf("clicking the file card should open the viewer: %v", model.fileView)
 	}
-	if !strings.Contains(model.renderLines(), "-1 old") {
-		t.Fatal("expanded card should show the diff body")
-	}
-	// Expanded body rows collapse on click.
-	bodyRow := row + 1
-	updated, _ = model.Update(mouseClickAt(2, bodyRow+1))
-	model = updated.(Model)
 	if model.expandedTools[0] {
-		t.Fatal("clicking an expanded body row should collapse the card")
+		t.Fatal("file card must not expand in place")
 	}
-	// Clicking the filename zone still opens the viewer.
-	updated, _ = model.Update(mouseClickAt(2, row+1))
+	view := model.View()
+	if !strings.Contains(view, "-1 old") || !strings.Contains(view, "+1 new") {
+		t.Fatalf("right-side viewer should show the edit diff:\n%s", view)
+	}
+	// A second click anywhere on the card closes it again.
+	updated, _ = model.Update(mouseClickAt(10, row+1))
 	model = updated.(Model)
-	if model.fileView == nil || model.expandedTools[0] {
-		t.Fatalf("filename click should open the viewer, fileView=%v expanded=%v",
-			model.fileView, model.expandedTools[0])
+	if model.fileView != nil {
+		t.Fatal("second click on the card should close the viewer")
 	}
 }
 

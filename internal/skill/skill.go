@@ -9,9 +9,10 @@
 //	---
 //	Instructions for the model...
 //
-// Skills are discovered from the project (<workspace>/.litecode/skills) and
-// the user home (~/.litecode/skills); project skills shadow user skills with
-// the same name.
+// Skills are discovered from four directories: the shared .agents/skills
+// convention and tinycode's native .tinycode/skills, at both the user home and the
+// project workspace. Precedence (later wins on name conflicts): user .agents,
+// user .tinycode, project .agents, project .tinycode.
 package skill
 
 import (
@@ -32,37 +33,56 @@ type Skill struct {
 	Body        string // markdown instructions after the frontmatter
 }
 
-// ProjectDir returns the workspace-level skills directory.
+// ProjectDir returns the workspace-level native skills directory (<workspace>/.tinycode/skills).
 func ProjectDir(workspaceRoot string) string {
-	return filepath.Join(workspaceRoot, ".litecode", "skills")
+	return filepath.Join(workspaceRoot, ".tinycode", "skills")
 }
 
-// UserDir returns the home-level skills directory (~/.litecode/skills).
+// ProjectAgentsDir returns the workspace-level shared skills directory
+// (<workspace>/.agents/skills).
+func ProjectAgentsDir(workspaceRoot string) string {
+	return filepath.Join(workspaceRoot, ".agents", "skills")
+}
+
+// UserDir returns the home-level native skills directory (~/.tinycode/skills).
 func UserDir() string {
+	return homeSubdir(".tinycode", "skills")
+}
+
+// UserAgentsDir returns the home-level shared skills directory (~/.agents/skills).
+func UserAgentsDir() string {
+	return homeSubdir(".agents", "skills")
+}
+
+func homeSubdir(parts ...string) string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".litecode", "skills")
+	return filepath.Join(append([]string{home}, parts...)...)
 }
 
-// Discover scans project and user skill directories. Project skills win on
-// name conflicts. Missing or unreadable directories are skipped silently so
-// one bad skill never blocks the session.
+// Discover scans user and project skill directories (.agents/skills and
+// .tinycode/skills at both levels). Later entries shadow earlier ones on name
+// conflicts: project beats user, and .tinycode beats .agents within the same level.
+// Missing or unreadable directories are skipped silently so one bad skill
+// never blocks the session.
 func Discover(workspaceRoot string) []Skill {
 	byName := map[string]Skill{}
 	for _, scan := range []struct {
 		dir    string
 		source string
 	}{
+		{UserAgentsDir(), "user"},
 		{UserDir(), "user"},
+		{ProjectAgentsDir(workspaceRoot), "project"},
 		{ProjectDir(workspaceRoot), "project"},
 	} {
 		if scan.dir == "" {
 			continue
 		}
 		for _, s := range scanDir(scan.dir, scan.source) {
-			byName[s.Name] = s // project is scanned last, so it shadows user
+			byName[s.Name] = s
 		}
 	}
 	skills := make([]Skill, 0, len(byName))
@@ -91,11 +111,16 @@ func scanDir(dir, source string) []Skill {
 	}
 	var out []Skill
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name(), "SKILL.md")
-		s, err := Load(path, source)
+		// Follow symlinks: ~/.agents/skills commonly links managed skills in.
+		full := filepath.Join(dir, entry.Name())
+		info, err := os.Stat(full)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		s, err := Load(filepath.Join(full, "SKILL.md"), source)
 		if err != nil {
 			continue
 		}

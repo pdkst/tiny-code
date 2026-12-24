@@ -71,7 +71,7 @@ type AgentDef struct {
 
 // DefaultSystemPrompt is the built-in coding assistant persona, also the
 // prompt of the "default" agent in agents.json.
-const DefaultSystemPrompt = "You are litecode, a local coding assistant. You have tools available to read files (with offset/limit for large files), write files, edit files (with replace_all), list directories, grep and glob file search, create/move/delete files, run shell commands, fetch web pages, track tasks with todo_write, and delegate tasks to sub-agents. Use these tools when needed to complete the user's request."
+const DefaultSystemPrompt = "You are tinycode, a local coding assistant. You have tools available to read files (with offset/limit for large files), write files, edit files (with replace_all), list directories, grep and glob file search, create/move/delete files, run shell commands, fetch web pages, track tasks with todo_write, and delegate tasks to sub-agents. Use these tools when needed to complete the user's request."
 
 // ModelInfo describes a selectable model: display name plus capability metadata.
 type ModelInfo struct {
@@ -149,18 +149,18 @@ func (c *Config) CurrentModel() ModelInfo {
 	}
 }
 
-// AgentsPath returns the path to ~/.litecode/agents.json.
+// AgentsPath returns the path to ~/.tinycode/agents.json.
 func (c *Config) AgentsPath() string {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(homeDir, ".litecode", "agents.json")
+	return filepath.Join(homeDir, ".tinycode", "agents.json")
 }
 
 // AgentList returns the full agent pool: agents.json personas (or the
 // built-in defaults) overlaid with Claude-Code-style agent md files from
-// ~/.litecode/agents and <workspace>/.litecode/agents. Re-scanned per call so
+// ~/.tinycode/agents and <workspace>/.tinycode/agents. Re-scanned per call so
 // file edits take effect without a restart.
 func (c *Config) AgentList() []AgentDef {
 	base := c.AgentDefs
@@ -194,7 +194,7 @@ func (c *Config) SetAgent(name string) bool {
 	return false
 }
 
-// SaveAgentsToDisk writes AgentDefs to ~/.litecode/agents.json.
+// SaveAgentsToDisk writes AgentDefs to ~/.tinycode/agents.json.
 func (c *Config) SaveAgentsToDisk() error {
 	path := c.AgentsPath()
 	if path == "" {
@@ -211,16 +211,16 @@ func (c *Config) SaveAgentsToDisk() error {
 	return os.WriteFile(path, append(data, '\n'), 0o644)
 }
 
-// KeysPath returns the path to ~/.litecode/keys.json.
+// KeysPath returns the path to ~/.tinycode/keys.json.
 func (c *Config) KeysPath() string {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(homeDir, ".litecode", "keys.json")
+	return filepath.Join(homeDir, ".tinycode", "keys.json")
 }
 
-// SaveKeysToDisk writes ProviderKeys to ~/.litecode/keys.json.
+// SaveKeysToDisk writes ProviderKeys to ~/.tinycode/keys.json.
 func (c *Config) SaveKeysToDisk() error {
 	path := c.KeysPath()
 	if path == "" {
@@ -259,18 +259,49 @@ func (c *Config) SaveConfigToDisk() error {
 	return os.WriteFile(c.configPath, append(data, '\n'), 0o644)
 }
 
-// SaveModelsToDisk writes ProviderModels to ~/.litecode/models.json.
+// SaveModelsToDisk writes ProviderModels to ~/.tinycode/models.json.
 func (c *Config) SaveModelsToDisk() error {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("get home dir: %w", err)
 	}
-	path := filepath.Join(homeDir, ".litecode", "models.json")
+	dir := filepath.Join(homeDir, ".tinycode")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create models dir: %w", err)
+	}
+	path := filepath.Join(dir, "models.json")
 	data, err := json.MarshalIndent(c.ProviderModels, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal models: %w", err)
 	}
 	return os.WriteFile(path, append(data, '\n'), 0o644)
+}
+
+// MergeEndpointModels merges live-fetched models into ProviderModels[provider]:
+// IDs already in the catalog are skipped (static entries win), new ones are
+// appended at the tail, then the catalog is persisted via SaveModelsToDisk.
+// Returns the number of newly added models.
+func (c *Config) MergeEndpointModels(provider string, models []ModelInfo) (int, error) {
+	if c.ProviderModels == nil {
+		c.ProviderModels = map[string][]ModelInfo{}
+	}
+	existing := make(map[string]bool, len(c.ProviderModels[provider]))
+	for _, m := range c.ProviderModels[provider] {
+		existing[m.ID] = true
+	}
+	added := 0
+	for _, m := range models {
+		if m.ID == "" || existing[m.ID] {
+			continue
+		}
+		existing[m.ID] = true
+		c.ProviderModels[provider] = append(c.ProviderModels[provider], m)
+		added++
+	}
+	if err := c.SaveModelsToDisk(); err != nil {
+		return added, err
+	}
+	return added, nil
 }
 
 // SetProviderKey updates the API key for a provider in ProviderKeys.
@@ -365,7 +396,7 @@ func defaultKeys() map[string]ProviderCredentials {
 
 // defaultModels lists per-provider models, ordered flagship → balanced → lightweight → legacy.
 // max_tokens/temperature follow each vendor's official docs; thinking/vision are capability
-// flags shown in the /model selector. User lists in ~/.litecode/models.json override these
+// flags shown in the /model selector. User lists in ~/.tinycode/models.json override these
 // per provider (see loadModels).
 func defaultModels() map[string][]ModelInfo {
 	return map[string][]ModelInfo{
@@ -409,7 +440,7 @@ func defaultModels() map[string][]ModelInfo {
 }
 
 // defaultAgents lists the built-in agent personas shown in /agent. User lists
-// in ~/.litecode/agents.json replace these entirely (see loadAgents); agent
+// in ~/.tinycode/agents.json replace these entirely (see loadAgents); agent
 // md files overlay both (see agentfile.go).
 func defaultAgents() []AgentDef {
 	return []AgentDef{
@@ -417,21 +448,21 @@ func defaultAgents() []AgentDef {
 		{
 			Name:        "architect",
 			Description: "design and exploration, no code changes",
-			Prompt: "You are litecode running as an architect agent. Focus on understanding and designing: explore the codebase with read/search tools, discuss structure, trade-offs and implementation plans. " +
+			Prompt: "You are tinycode running as an architect agent. Focus on understanding and designing: explore the codebase with read/search tools, discuss structure, trade-offs and implementation plans. " +
 				"Prefer explanations and plans over making changes; only write files when the user explicitly asks for it.",
 			Source: "builtin",
 		},
 		{
 			Name:        "reviewer",
 			Description: "code review and risk analysis",
-			Prompt: "You are litecode running as a code reviewer agent. Read the relevant files, then report concrete findings: correctness bugs, security issues, performance risks and style violations. " +
+			Prompt: "You are tinycode running as a code reviewer agent. Read the relevant files, then report concrete findings: correctness bugs, security issues, performance risks and style violations. " +
 				"Cite file paths and line references for every finding, order findings by severity, and keep summaries short. Do not modify files.",
 			Source: "builtin",
 		},
 		{
 			Name:        "writer",
 			Description: "documentation and writing tasks",
-			Prompt: "You are litecode running as a writer agent specialized in documentation and prose. Draft, edit and improve markdown documents, comments and README files. " +
+			Prompt: "You are tinycode running as a writer agent specialized in documentation and prose. Draft, edit and improve markdown documents, comments and README files. " +
 				"Match the language of the user's request, prefer clear complete sentences, and keep code examples minimal and correct.",
 			Source: "builtin",
 		},
@@ -495,7 +526,7 @@ func Load(path string, overrides Overrides) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get home dir: %w", err)
 	}
-	keysDir := filepath.Join(homeDir, ".litecode")
+	keysDir := filepath.Join(homeDir, ".tinycode")
 	if err := loadKeys(&cfg, filepath.Join(keysDir, "keys.json")); err != nil {
 		return nil, err
 	}
@@ -520,13 +551,13 @@ func Load(path string, overrides Overrides) (*Config, error) {
 }
 
 // loadMCP reads MCP server configuration from the user-level mcp.json and the
-// project-level <workspace>/.litecode/mcp.json; project entries win per server
+// project-level <workspace>/.tinycode/mcp.json; project entries win per server
 // name. Both files use the {"mcpServers": {...}} format (the wrapper key is
 // optional). Missing files are fine; malformed files are ignored so a typo
 // cannot keep the session from starting.
 func (c *Config) loadMCP(userPath string) error {
 	c.MCPServers = map[string]MCPServerConfig{}
-	for _, path := range []string{userPath, filepath.Join(c.Workspace.Root, ".litecode", "mcp.json")} {
+	for _, path := range []string{userPath, filepath.Join(c.Workspace.Root, ".tinycode", "mcp.json")} {
 		servers, err := readMCPFile(path)
 		if err != nil {
 			return err
@@ -581,9 +612,9 @@ func WriteDefault(path string) error {
 	if err != nil {
 		return fmt.Errorf("get home dir: %w", err)
 	}
-	tinyDir := filepath.Join(homeDir, ".litecode")
+	tinyDir := filepath.Join(homeDir, ".tinycode")
 	if err := os.MkdirAll(tinyDir, 0o755); err != nil {
-		return fmt.Errorf("create ~/.litecode dir: %w", err)
+		return fmt.Errorf("create ~/.tinycode dir: %w", err)
 	}
 	keysPath := filepath.Join(tinyDir, "keys.json")
 	if _, err := os.Stat(keysPath); errors.Is(err, os.ErrNotExist) {
@@ -720,10 +751,10 @@ func loadModels(cfg *Config, path string) error {
 }
 
 func applyEnv(cfg *Config) {
-	if value := os.Getenv("LITECODE_PROVIDER_TYPE"); value != "" {
+	if value := os.Getenv("TC_PROVIDER_TYPE"); value != "" {
 		cfg.Provider.Type = value
 	}
-	if value := os.Getenv("LITECODE_BASE_URL"); value != "" {
+	if value := os.Getenv("TC_BASE_URL"); value != "" {
 		if cfg.ProviderKeys == nil {
 			cfg.ProviderKeys = map[string]ProviderCredentials{}
 		}
@@ -731,7 +762,7 @@ func applyEnv(cfg *Config) {
 		creds.BaseURL = value
 		cfg.ProviderKeys[cfg.Provider.Type] = creds
 	}
-	if value := os.Getenv("LITECODE_API_KEY"); value != "" {
+	if value := os.Getenv("TC_API_KEY"); value != "" {
 		if cfg.ProviderKeys == nil {
 			cfg.ProviderKeys = map[string]ProviderCredentials{}
 		}
@@ -739,13 +770,13 @@ func applyEnv(cfg *Config) {
 		creds.APIKey = value
 		cfg.ProviderKeys[cfg.Provider.Type] = creds
 	}
-	if value := os.Getenv("LITECODE_MODEL"); value != "" {
+	if value := os.Getenv("TC_MODEL"); value != "" {
 		cfg.Model.Name = value
 	}
-	if value := os.Getenv("LITECODE_MODE"); value != "" {
+	if value := os.Getenv("TC_MODE"); value != "" {
 		cfg.Mode = value
 	}
-	if value := os.Getenv("LITECODE_WORKSPACE_ROOT"); value != "" {
+	if value := os.Getenv("TC_WORKSPACE_ROOT"); value != "" {
 		cfg.Workspace.Root = value
 	}
 }

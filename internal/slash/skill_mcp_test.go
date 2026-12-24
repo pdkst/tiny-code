@@ -8,8 +8,8 @@ import (
 func TestSkillCommandListsAndShows(t *testing.T) {
 	cmd := &SkillCommand{Provider: func() []SkillEntry {
 		return []SkillEntry{
-			{Name: "alpha", Description: "do alpha", Source: "project", Path: "/p/.litecode/skills/alpha/SKILL.md"},
-			{Name: "beta", Source: "user", Path: "/u/.litecode/skills/beta/SKILL.md"},
+			{Name: "alpha", Description: "do alpha", Source: "project", Path: "/p/.tinycode/skills/alpha/SKILL.md"},
+			{Name: "beta", Source: "user", Path: "/u/.tinycode/skills/beta/SKILL.md"},
 		}
 	}}
 
@@ -23,7 +23,7 @@ func TestSkillCommandListsAndShows(t *testing.T) {
 
 	result = cmd.Handle("/skill alpha")
 	if !result.Handled || !strings.Contains(result.Output, "skill: alpha [project]") ||
-		!strings.Contains(result.Output, "path: /p/.litecode/skills/alpha/SKILL.md") {
+		!strings.Contains(result.Output, "path: /p/.tinycode/skills/alpha/SKILL.md") {
 		t.Errorf("detail output = %q", result.Output)
 	}
 

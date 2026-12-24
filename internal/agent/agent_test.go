@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -9,13 +10,13 @@ import (
 	"sync"
 	"testing"
 
-	"litecode/internal/config"
-	"litecode/internal/llm"
-	"litecode/internal/logger"
-	"litecode/internal/safety"
-	"litecode/internal/session"
-	"litecode/internal/skill"
-	"litecode/internal/tools"
+	"tinycode/internal/config"
+	"tinycode/internal/llm"
+	"tinycode/internal/logger"
+	"tinycode/internal/safety"
+	"tinycode/internal/session"
+	"tinycode/internal/skill"
+	"tinycode/internal/tools"
 )
 
 // scriptedClient replays pre-built responses in order and records requests.
@@ -294,7 +295,7 @@ func TestSkillToolDefAppearsWhenSkillsExist(t *testing.T) {
 		{TextContent: "done"},
 	}, nil)
 	skillRoot := t.TempDir()
-	skillDir := filepath.Join(skillRoot, ".litecode", "skills", "alpha")
+	skillDir := filepath.Join(skillRoot, ".tinycode", "skills", "alpha")
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -414,6 +415,105 @@ func TestExpandMentionsQuotesFiles(t *testing.T) {
 	out = ag.expandMentions("看看 @missing.txt")
 	if !strings.Contains(out, "读取失败") {
 		t.Fatalf("missing file should note the failure: %q", out)
+	}
+}
+
+func TestExpandSkillMentionsQuotesSkill(t *testing.T) {
+	ag, _, _ := newTestAgent(t, nil, nil)
+	root := ag.deps.Files.Workspace()
+	dir := filepath.Join(root, ".tinycode", "skills", "pdf-export")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := "---\nname: pdf-export\ndescription: 把文档导出为 PDF\n---\n使用 pdftotext 提取文本\n"
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// $ 与 ¥ 都能引用技能，原文本保留，技能正文追加到消息末尾
+	for _, input := range []string{"帮我用 $pdf-export 处理", "帮我用 ¥pdf-export 处理"} {
+		out := ag.expandSkillMentions(input, input)
+		if !strings.HasPrefix(out, input) {
+			t.Fatalf("original text should be preserved: %q", out)
+		}
+		if !strings.Contains(out, "[引用技能 pdf-export]") || !strings.Contains(out, "使用 pdftotext 提取文本") {
+			t.Fatalf("skill body not injected: %q", out)
+		}
+		if !strings.Contains(out, "[/引用技能]") {
+			t.Fatalf("skill block not closed: %q", out)
+		}
+	}
+
+	// 同一技能只展开一次
+	dup := ag.expandSkillMentions("$pdf-export 和 $pdf-export", "$pdf-export 和 $pdf-export")
+	if n := strings.Count(dup, "[引用技能 pdf-export]"); n != 1 {
+		t.Fatalf("skill expanded %d times, want 1", n)
+	}
+
+	// 不存在的名字（如金额 $100）原样保留，不追加任何错误块
+	out := ag.expandSkillMentions("价格 $100 和 ¥200", "价格 $100 和 ¥200")
+	if out != "价格 $100 和 ¥200" {
+		t.Fatalf("unknown tokens should be untouched: %q", out)
+	}
+}
+
+func TestRunWithAttachmentsSendsImageAndPastedText(t *testing.T) {
+	ag, client, state := newTestAgent(t, []*llm.StreamResponse{{TextContent: "done"}}, nil)
+	root := state.Workspace
+	if err := os.WriteFile(filepath.Join(root, "note.txt"), []byte("file body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, ".tinycode", "attachments")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	imgPath := filepath.Join(dir, "shot.png")
+	imgBytes := []byte("\x89PNG\r\n\x1a\npixels")
+	if err := os.WriteFile(imgPath, imgBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pasted := "[Pasted text #1 +2 lines]\nline one\n@note.txt inside paste\n[/Pasted text #1]"
+	att := Attachments{
+		PastedText: pasted,
+		Images:     []session.ImageAttachment{{Name: "Image #1", MediaType: "image/png", Path: imgPath}},
+	}
+	if err := ag.RunWithAttachments(context.Background(), state, "看看 @note.txt", att, nil, func(string) error { return nil }); err != nil {
+		t.Fatalf("RunWithAttachments returned error: %v", err)
+	}
+
+	if len(state.Messages) == 0 {
+		t.Fatal("no user message appended")
+	}
+	userMsg := state.Messages[0]
+	if !strings.Contains(userMsg.Content, "[引用文件 note.txt]") || !strings.Contains(userMsg.Content, "file body") {
+		t.Fatalf("mention not expanded: %q", userMsg.Content)
+	}
+	// Pasted text is appended verbatim and its @token is not expanded.
+	if strings.Count(userMsg.Content, "[引用文件 note.txt]") != 1 {
+		t.Fatalf("pasted text must not be scanned for mentions: %q", userMsg.Content)
+	}
+	if !strings.Contains(userMsg.Content, pasted) {
+		t.Fatalf("pasted text missing from user message: %q", userMsg.Content)
+	}
+	if len(userMsg.Images) != 1 || userMsg.Images[0].MediaType != "image/png" ||
+		userMsg.Images[0].Data != base64.StdEncoding.EncodeToString(imgBytes) {
+		t.Fatalf("image attachment not hydrated: %+v", userMsg.Images)
+	}
+
+	calls := client.callsSnapshot()
+	if len(calls) == 0 || len(calls[0].Messages) == 0 {
+		t.Fatalf("expected a request with messages, got %+v", calls)
+	}
+	first := calls[0].Messages[0]
+	var foundImage bool
+	for _, block := range first.Content {
+		if block.Type == "image" && block.MediaType == "image/png" && block.Data == base64.StdEncoding.EncodeToString(imgBytes) {
+			foundImage = true
+		}
+	}
+	if !foundImage {
+		t.Fatalf("request missing image content block: %+v", first.Content)
 	}
 }
 

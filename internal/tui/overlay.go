@@ -4,13 +4,15 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"litecode/internal/agent"
-	"litecode/internal/config"
-	"litecode/internal/session"
+	"tinycode/internal/agent"
+	"tinycode/internal/config"
+	"tinycode/internal/llm"
+	"tinycode/internal/session"
 )
 
 // overlay identifies which modal overlay is active
@@ -21,6 +23,7 @@ const (
 	overlaySession
 	overlayMode
 	overlayModel
+	overlayEndpointModels
 	overlayProvider
 	overlayAgent
 	overlayPending
@@ -35,13 +38,15 @@ func (m *Model) closeOverlay() {
 	m.overlay = overlayNone
 	m.configStep = 0
 	m.input.SetValue("")
-	m.input.Placeholder = "Ask litecode"
+	m.input.Placeholder = "Ask tinycode"
+	m.attachments = nil
 }
 
 func (m *Model) openOverlay(o overlay) {
 	m.overlay = o
 	m.closeSlashCompletion()
 	m.input.SetValue("")
+	m.attachments = nil
 }
 
 // --- overlay key dispatch ---
@@ -54,6 +59,8 @@ func (m Model) handleOverlayKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleModeKeys(msg)
 	case overlayModel:
 		return m.handleModelKeys(msg)
+	case overlayEndpointModels:
+		return m.handleEndpointKeys(msg)
 	case overlayProvider:
 		return m.handleConfigKeys(msg)
 	case overlayAgent:
@@ -315,6 +322,111 @@ func (m Model) handleModelKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// --- endpoint model picker (/models) ---
+
+// fetchEndpointModelsCmd queries the provider /models endpoint off the UI
+// thread; the result lands back as endpointModelsMsg (picker update or save).
+func (m Model) fetchEndpointModelsCmd(save bool) tea.Cmd {
+	cfg := m.cfg
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		models, err := llm.ListModels(ctx, cfg)
+		return endpointModelsMsg{models: models, err: err, save: save}
+	}
+}
+
+// handleEndpointModels applies the fetched /models result: save=true merges
+// into models.json and reports to the conversation; otherwise it fills the
+// picker overlay list (or its error state).
+func (m Model) handleEndpointModels(msg endpointModelsMsg) tea.Model {
+	if msg.save {
+		if msg.err != nil {
+			m.appendLine(session.Line{Type: "error", Content: "拉取端点模型失败: " + msg.err.Error()})
+			return m
+		}
+		added, err := m.cfg.MergeEndpointModels(m.cfg.Provider.Type, msg.models)
+		if err != nil {
+			m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("保存 models.json: %v（本次新增 %d 个）", err, added)})
+			return m
+		}
+		m.appendLine(session.Line{Type: "system", Content: fmt.Sprintf("已合并端点模型到 models.json：共 %d 个，新增 %d 个", len(msg.models), added)})
+		return m
+	}
+	m.endpointLoading = false
+	if msg.err != nil {
+		m.endpointErr = msg.err.Error()
+		return m
+	}
+	if len(msg.models) == 0 {
+		m.endpointErr = "端点未返回任何模型"
+		return m
+	}
+	m.endpointModels = msg.models
+	return m
+}
+
+func (m Model) handleEndpointKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyEsc, tea.KeyCtrlC:
+		m.closeOverlay()
+		return m, nil
+	}
+	if m.endpointLoading || m.endpointErr != "" || len(m.endpointModels) == 0 {
+		return m, nil
+	}
+	switch msg.Type {
+	case tea.KeyUp:
+		if m.endpointIndex > 0 {
+			m.endpointIndex--
+		}
+	case tea.KeyDown:
+		if m.endpointIndex < len(m.endpointModels)-1 {
+			m.endpointIndex++
+		}
+	case tea.KeyEnter:
+		selected := m.endpointModels[m.endpointIndex]
+		m.cfg.Model.Name = selected.ID
+		m.state.Model = selected.ID
+		m.refreshStatus("")
+		if err := m.cfg.SaveConfigToDisk(); err != nil {
+			m.appendLine(session.Line{Type: "error", Content: fmt.Sprintf("save config: %v", err)})
+		}
+		m.closeOverlay()
+	}
+	return m, nil
+}
+
+// renderEndpointModels paints the live /models picker: loading hint, error
+// message, or the same SelectList flavor as /model with the active model
+// highlighted.
+func (m Model) renderEndpointModels() string {
+	if m.endpointLoading {
+		lines := []string{
+			styleBold.Render("Endpoint models:"),
+			styleHint.Render("  正在从端点拉取模型列表…（Esc 取消）"),
+		}
+		return lipgloss.NewStyle().Padding(1, 2).Render(strings.Join(lines, "\n"))
+	}
+	if m.endpointErr != "" {
+		lines := []string{
+			styleBold.Render("Endpoint models:"),
+			styleError.Render("  拉取失败: " + m.endpointErr),
+			styleHint.Render("  Esc 关闭"),
+		}
+		return lipgloss.NewStyle().Padding(1, 2).Render(strings.Join(lines, "\n"))
+	}
+	labels := make([]string, len(m.endpointModels))
+	current := ""
+	for i, info := range m.endpointModels {
+		labels[i] = modelSelectLabel(info)
+		if info.ID == m.state.Model {
+			current = labels[i]
+		}
+	}
+	return renderSelectList("Endpoint models (↑↓ select, Enter switch, Esc cancel):", labels, current, m.endpointIndex)
+}
+
 // agentSelectLabel renders an agent row as "name — description  [source]".
 func agentSelectLabel(def config.AgentDef) string {
 	label := def.Name
@@ -498,6 +610,8 @@ func (m Model) renderOverlay() string {
 			}
 		}
 		return renderSelectList("Select model (↑↓ select, Enter confirm, Esc cancel):", labels, current, m.modelIndex)
+	case overlayEndpointModels:
+		return m.renderEndpointModels()
 	case overlayProvider:
 		return m.renderConfigStep()
 	case overlayAgent:

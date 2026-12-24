@@ -8,7 +8,7 @@ import (
 )
 
 // Custom prompt commands: Claude-Code-style markdown files at
-// <workspace>/.litecode/commands/*.md and ~/.litecode/commands/*.md (project
+// <workspace>/.tinycode/commands/*.md and ~/.tinycode/commands/*.md (project
 // shadows user on the same name). Frontmatter honors `description`; the body
 // is the prompt template with $ARGUMENTS replaced by what the user typed
 // after the command name:
@@ -112,14 +112,14 @@ func userCommandsDir() string {
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".litecode", "commands")
+	return filepath.Join(home, ".tinycode", "commands")
 }
 
 func projectCommandsDir(workspace string) string {
 	if workspace == "" {
 		return ""
 	}
-	return filepath.Join(workspace, ".litecode", "commands")
+	return filepath.Join(workspace, ".tinycode", "commands")
 }
 
 func scanCommandsDir(dir, source string) []customCommand {

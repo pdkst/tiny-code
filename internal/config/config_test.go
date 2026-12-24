@@ -9,8 +9,8 @@ import (
 )
 
 func TestLoadWritesDefaultAndAppliesOverrides(t *testing.T) {
-	t.Setenv("LITECODE_MODEL", "env-model")
-	t.Setenv("LITECODE_API_KEY", "test-key")
+	t.Setenv("TC_MODEL", "env-model")
+	t.Setenv("TC_API_KEY", "test-key")
 	root := t.TempDir()
 	configPath := filepath.Join(root, "configs", "config.json")
 
@@ -77,6 +77,8 @@ func TestSaveConfigToDiskNoPath(t *testing.T) {
 }
 
 func TestSaveModelsToDisk(t *testing.T) {
+	// 隔离真实 home：此前该测试会覆写用户机器上的 ~/.tinycode/models.json。
+	t.Setenv("HOME", t.TempDir())
 	cfg := Default()
 	cfg.ProviderModels = map[string][]ModelInfo{
 		"anthropic": {{ID: "claude-opus-4-7", DisplayName: "Claude Opus 4.7", MaxTokens: 64000, Temperature: 1.0, Thinking: true, Vision: true}},
@@ -85,7 +87,7 @@ func TestSaveModelsToDisk(t *testing.T) {
 		t.Fatalf("SaveModelsToDisk returned error: %v", err)
 	}
 	homeDir, _ := os.UserHomeDir()
-	path := filepath.Join(homeDir, ".litecode", "models.json")
+	path := filepath.Join(homeDir, ".tinycode", "models.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read saved models: %v", err)
@@ -100,6 +102,45 @@ func TestSaveModelsToDisk(t *testing.T) {
 	got := loaded["anthropic"][0]
 	if got.ID != "claude-opus-4-7" || got.DisplayName != "Claude Opus 4.7" || got.MaxTokens != 64000 || !got.Thinking || !got.Vision {
 		t.Fatalf("unexpected model info after round-trip: %+v", got)
+	}
+}
+
+func TestMergeEndpointModels(t *testing.T) {
+	// 隔离真实 home：MergeEndpointModels 落盘写 ~/.tinycode/models.json，
+	// 不能覆盖用户机器上的静态模型清单。
+	t.Setenv("HOME", t.TempDir())
+	cfg := Default()
+	cfg.Provider.Type = "glm"
+	cfg.ProviderModels = map[string][]ModelInfo{
+		"glm": {{ID: "glm-5.3", DisplayName: "GLM 5.3"}},
+	}
+	added, err := cfg.MergeEndpointModels("glm", []ModelInfo{
+		{ID: "glm-5.3", DisplayName: "GLM 5.3"}, // 已存在 → 跳过
+		{ID: "glm-4.7-airx", DisplayName: "GLM 4.7 AirX"},
+		{ID: "", DisplayName: "ghost"}, // 空 ID → 跳过
+		{ID: "glm-4-lite"},             // 新增，无 display name
+	})
+	if err != nil {
+		t.Fatalf("MergeEndpointModels: %v", err)
+	}
+	if added != 2 {
+		t.Fatalf("expected 2 added, got %d", added)
+	}
+	list := cfg.ProviderModels["glm"]
+	if len(list) != 3 || list[0].ID != "glm-5.3" || list[1].ID != "glm-4.7-airx" || list[2].ID != "glm-4-lite" {
+		t.Fatalf("unexpected merged list: %+v", list)
+	}
+	homeDir, _ := os.UserHomeDir()
+	data, err := os.ReadFile(filepath.Join(homeDir, ".tinycode", "models.json"))
+	if err != nil {
+		t.Fatalf("read persisted models.json: %v", err)
+	}
+	var loaded map[string][]ModelInfo
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		t.Fatalf("parse persisted models.json: %v", err)
+	}
+	if len(loaded["glm"]) != 3 {
+		t.Fatalf("expected 3 glm models on disk, got %d", len(loaded["glm"]))
 	}
 }
 
@@ -315,7 +356,7 @@ func TestLoadMCPMergesUserAndProject(t *testing.T) {
 	if err := os.WriteFile(userPath, []byte(userData), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	projectDir := filepath.Join(root, "project", ".litecode")
+	projectDir := filepath.Join(root, "project", ".tinycode")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

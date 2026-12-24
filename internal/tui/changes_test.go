@@ -7,9 +7,9 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"litecode/internal/agent"
-	"litecode/internal/session"
-	"litecode/internal/tools"
+	"tinycode/internal/agent"
+	"tinycode/internal/session"
+	"tinycode/internal/tools"
 )
 
 func TestWorkspaceChangesSummarizedAfterDone(t *testing.T) {

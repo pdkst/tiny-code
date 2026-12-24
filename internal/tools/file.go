@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"litecode/internal/safety"
+	"tinycode/internal/safety"
 )
 
 type DiffPreview struct {

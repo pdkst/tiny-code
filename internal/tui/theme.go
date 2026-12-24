@@ -7,9 +7,9 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
-	"litecode/internal/tools"
-	"litecode/pkg/types"
-	"litecode/pkg/uikit"
+	"tinycode/internal/tools"
+	"tinycode/pkg/types"
+	"tinycode/pkg/uikit"
 )
 
 // 集中配色与高影响面的界面渲染（状态栏、模式色、欢迎横幅）。色值直接
@@ -132,18 +132,42 @@ func todoBadge(store *tools.TodoStore) string {
 	return text + " " + bar
 }
 
-// welcomeBanner 是空会话时的首屏横幅：渐变品牌标题 + 人设/模型 + 常用快捷
-// 键提示。只在会话为空且无流式内容时出现在顶部，随第一条消息滚出视野。
-func welcomeBanner(agent, model string) string {
-	return uikit.Banner{
-		Title:    "✦ litecode",
-		Version:  "v" + types.Version,
-		Subtitle: agent + " · " + model,
-		Items: []uikit.MenuItem{
-			{Key: "/help", Desc: "命令"},
-			{Key: "Shift+Tab", Desc: "模式"},
-			{Key: "@路径", Desc: "引用文件"},
-			{Key: "!命令", Desc: "shell"},
-		},
+// startupLogo 是启动页的块状字标：两行 30 列，逐行渐变着色。
+var startupLogo = []string{
+	"▀█▀ █ █▄ █ █▄█ █▀▀ █▀█ █▀▄ █▀▀",
+	" █  █ █ ▀█  █  █▄▄ █▄█ █▄▀ ███",
+}
+
+// startupPage 是新窗口（空会话）时的启动页：渐变字标 + 标语/版本 + 身份
+// 信息条 + 「快速开始」提示面板 + 底部引导语，在视口内水平/垂直居中。
+// 只在会话为空且无流式内容时出现，随第一条消息滚出视野。
+func startupPage(m *Model) string {
+	w, h := m.viewport.Width, m.viewport.Height
+	if w <= 0 {
+		w = 80
+	}
+	return uikit.StartupPage{
+		Logo:       startupLogo,
+		Tagline:    "本地 AI 编码搭档",
+		Version:    "v" + types.Version,
+		Meta:       []string{"✦ " + m.cfg.Agent.Name, m.state.Model, m.state.Mode, "⌂ " + shortenHome(m.state.Workspace)},
+		PanelTitle: "快速开始",
+		Sections: []uikit.StartupSection{{
+			Tips: []uikit.StartupTip{
+				{Key: "/help", Desc: "查看全部命令"},
+				{Key: "@路径", Desc: "引用文件"},
+				{Key: "Shift+Tab", Desc: "切换权限模式"},
+				{Key: "$技能", Desc: "引用技能"},
+				{Key: "!命令", Desc: "执行 shell"},
+				{Key: "Ctrl+T", Desc: "任务清单"},
+				{Key: "/compact", Desc: "压缩上下文"},
+				{Key: "/models", Desc: "切换模型"},
+				{Key: "Esc", Desc: "中断 / 关闭"},
+				{Key: "Ctrl+V", Desc: "粘贴图片 / 文本"},
+			},
+		}},
+		Footer: "输入你的任务开始 · Enter 发送 · / 唤出命令 · @ 引用文件 · $ 引用技能",
+		Width:  w,
+		Height: h,
 	}.View()
 }

@@ -3,7 +3,7 @@
 // Two locations are honored, mirroring the skill discovery layout:
 //
 //	<workspace>/AGENTS.md      project instructions (usually committed)
-//	~/.litecode/AGENTS.md      user-global instructions
+//	~/.tinycode/AGENTS.md      user-global instructions
 //
 // Both are optional; their markdown content is appended to the system prompt
 // so the model follows project conventions. Files are re-read on every call,
@@ -32,13 +32,13 @@ func Project(root string) File {
 	return read(filepath.Join(root, FileName))
 }
 
-// User returns the user-global ~/.litecode/AGENTS.md.
+// User returns the user-global ~/.tinycode/AGENTS.md.
 func User() File {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return File{}
 	}
-	return read(filepath.Join(home, ".litecode", FileName))
+	return read(filepath.Join(home, ".tinycode", FileName))
 }
 
 func read(path string) File {

@@ -7,8 +7,8 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	"github.com/charmbracelet/lipgloss"
 
-	"litecode/internal/session"
-	"litecode/pkg/uikit"
+	"tinycode/internal/session"
+	"tinycode/pkg/uikit"
 )
 
 // Floating panes: the file viewer opened from file tool cards docks to the

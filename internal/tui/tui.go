@@ -17,13 +17,13 @@ import (
 	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
 
-	"litecode/internal/agent"
-	"litecode/internal/config"
-	"litecode/internal/safety"
-	"litecode/internal/session"
-	"litecode/internal/slash"
-	"litecode/internal/tools"
-	"litecode/pkg/uikit"
+	"tinycode/internal/agent"
+	"tinycode/internal/config"
+	"tinycode/internal/safety"
+	"tinycode/internal/session"
+	"tinycode/internal/slash"
+	"tinycode/internal/tools"
+	"tinycode/pkg/uikit"
 )
 
 const (
@@ -52,6 +52,12 @@ type Runner interface {
 	Continue(context.Context, *session.State, func(agent.ToolCall), func(string) error) error
 	// Compact summarizes and truncates the conversation (/compact).
 	Compact(context.Context, *session.State) (string, error)
+}
+
+// attachmentRunner is implemented by runners that accept pasted-text/image
+// attachments (agent.Agent). Others fall back to plain Run.
+type attachmentRunner interface {
+	RunWithAttachments(context.Context, *session.State, string, agent.Attachments, func(agent.ToolCall), func(string) error) error
 }
 
 type SessionManager interface {
@@ -85,14 +91,18 @@ type ModeSetter interface {
 }
 
 type Model struct {
-	ctx         context.Context
-	runner      Runner
-	manager     SessionManager
-	store       SessionStore
-	applier     FileApplier
-	state       *session.State
-	cfg         *config.Config
-	input       textinput.Model
+	ctx     context.Context
+	runner  Runner
+	manager SessionManager
+	store   SessionStore
+	applier FileApplier
+	state   *session.State
+	cfg     *config.Config
+	input   textinput.Model
+	// Pending prompt attachments (clipboard images / pasted text blocks),
+	// consumed by the next startAgent submission.
+	attachments []pendingAttachment
+	attachSeq   int
 	viewport    viewport.Model
 	status      string
 	statusState string // 状态栏活动徽章："" | running | compacting | interrupted | error
@@ -113,6 +123,12 @@ type Model struct {
 	modeIndex int
 	// Model selection
 	modelIndex int
+	// Endpoint model picker (/models): live list fetched from the provider's
+	// /models endpoint, with loading/error state while the fetch runs.
+	endpointModels  []config.ModelInfo
+	endpointErr     string
+	endpointLoading bool
+	endpointIndex   int
 	// Agent persona selection
 	agentIndex int
 	// Provider config sub-state
@@ -125,9 +141,11 @@ type Model struct {
 	slashOpen        bool
 	lastSlashInput   string // track previous input to avoid unnecessary refresh
 	slashRender      string // cached rendered string
-	completionKind   string // "slash" | "file" — which popup flavor is open
+	completionKind   string // "slash" | "file" | "skill" — which popup flavor is open
 	// fileIdx caches the workspace file walk for @mention completion.
 	fileIdx *fileIndex
+	// skillIdx caches discovered skills for $/¥ skill mention completion.
+	skillIdx *skillIndex
 	// Tool expansion
 	expandedTools   map[int]bool
 	currentResponse string
@@ -207,22 +225,26 @@ type compactMsg struct {
 }
 type memoryEditedMsg struct{ err error }
 
+// endpointModelsMsg carries the result of a provider /models fetch:
+// save=true merges into models.json, false updates the picker overlay.
+type endpointModelsMsg struct {
+	models []config.ModelInfo
+	err    error
+	save   bool
+}
+
 // toggleLine identifies a clickable toggle in the rendered viewport content.
 // lineIndex is the session line index, or -1 for the streaming-thinking toggle
 // and for synthesized live sub-agent cards (which carry paneID instead).
-// splitX optionally splits a row into two click zones: content columns left
-// of it trigger the primary action (e.g. open the file viewer), columns at or
-// right of it fall back to the plain toggle (expand/collapse).
 type toggleLine struct {
 	kind      string // "thinking" | "tool" | "pending" | "subagent" | "fileview"
 	lineIndex int
-	splitX    int    // content column where the fallback zone starts; 0 = whole row
 	paneID    string // sub-agent pane id for synthesized cards (lineIndex = -1)
 }
 
 func NewModel(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config) Model {
 	input := textinput.New()
-	input.Placeholder = "输入消息，/ 唤出命令 · @ 引用文件 · ! 执行 shell"
+	input.Placeholder = "输入消息，/ 唤出命令 · @ 引用文件 · $ 引用技能 · Ctrl+V 粘贴 · ! 执行 shell"
 	input.PlaceholderStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 	input.Prompt = "❯ "
 	input.PromptStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("141"))
@@ -883,7 +905,7 @@ func (m *Model) renderLines() string {
 	// 必须经 renderConversation 的 header 计入，否则点击目标整体错位）。
 	header := ""
 	if len(m.manager.CurrentLines()) == 0 && m.currentResponse == "" && m.thinkingContent == "" {
-		header = welcomeBanner(m.cfg.Agent.Name, m.state.Model)
+		header = startupPage(m)
 	}
 	content := renderConversation(convView{
 		header:            header,
@@ -952,6 +974,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.sessionIndex = min(m.sessionIndex, len(msg.sessions))
 		}
 		return m, nil
+	case endpointModelsMsg:
+		return m.handleEndpointModels(msg), nil
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -960,6 +984,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
+	case clipboardMsg:
+		return m.handleClipboardPaste(msg)
 	case tea.KeyMsg:
 		// Overlay mode dispatch
 		if m.overlay != overlayNone {
@@ -1149,6 +1175,19 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 		m.openOverlay(overlayModel)
 		m.modelIndex = 0
 		return m, nil
+	case slash.ActionShowEndpointModels:
+		m.openOverlay(overlayEndpointModels)
+		m.endpointModels = nil
+		m.endpointErr = ""
+		m.endpointLoading = true
+		m.endpointIndex = 0
+		return m, m.fetchEndpointModelsCmd(false)
+	case slash.ActionSaveEndpointModels:
+		m.closeSlashCompletion()
+		m.input.SetValue("")
+		m.appendLine(session.Line{Type: "slash", Content: value})
+		m.appendLine(session.Line{Type: "system", Content: "正在从端点拉取模型列表…"})
+		return m, m.fetchEndpointModelsCmd(true)
 	case slash.ActionShowProviders:
 		m.openOverlay(overlayProvider)
 		m.configStep = 1
@@ -1220,12 +1259,35 @@ func (m Model) handleSlashResult(value string, result slash.Result) (tea.Model, 
 
 // --- agent launch ---
 
-func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
-	m.appendLine(session.Line{Type: "user", Content: value})
+func (m Model) startAgent(value string, atts ...pendingAttachment) (tea.Model, tea.Cmd) {
+	m.attachments = nil
+	var pastedBlocks []string
+	var images []session.ImageAttachment
+	for _, att := range atts {
+		switch att.kind {
+		case "text":
+			pastedBlocks = append(pastedBlocks, fmt.Sprintf("[Pasted text #%d +%d lines]\n%s\n[/Pasted text #%d]", att.id, att.lines, att.text, att.id))
+		case "image":
+			images = append(images, session.ImageAttachment{Name: att.name, MediaType: att.mediaType, Path: att.path})
+		}
+	}
+	pastedText := strings.Join(pastedBlocks, "\n\n")
+	lineContent := value
+	if pastedText != "" {
+		if lineContent != "" {
+			lineContent += "\n\n"
+		}
+		lineContent += pastedText
+	}
+	m.appendLine(session.Line{Type: "user", Content: lineContent, Images: images})
 	m.rememberInput(value)
 	// Auto-name session with first user message
 	if m.manager.Current().Name == "" {
-		truncated := value
+		nameSrc := value
+		if nameSrc == "" {
+			nameSrc = "附件消息"
+		}
+		truncated := nameSrc
 		if len(truncated) > 40 {
 			truncated = truncated[:40] + "..."
 		}
@@ -1238,7 +1300,7 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 	m.closeSlashCompletion()
 	m.input.SetValue("")
 	if m.cfg.APIKey() == "" {
-		m.appendLine(session.Line{Type: "error", Content: "api_key not configured - set it in ~/.litecode/keys.json or env LITECODE_API_KEY"})
+		m.appendLine(session.Line{Type: "error", Content: "api_key not configured - set it in ~/.tinycode/keys.json or env TC_API_KEY"})
 		return m, nil
 	}
 	m.busy = true
@@ -1247,19 +1309,24 @@ func (m Model) startAgent(value string) (tea.Model, tea.Cmd) {
 	m.refreshStatus("running")
 	runCtx, cancel := context.WithCancel(m.ctx)
 	m.cancel = cancel
-	go func(input string) {
-		err := m.runner.Run(runCtx, m.state, input, func(call agent.ToolCall) {
-			m.events <- toolMsg{call: call}
-		}, func(chunk string) error {
+	go func(input string, att agent.Attachments, lineText string) {
+		onTool := func(call agent.ToolCall) { m.events <- toolMsg{call: call} }
+		onChunk := func(chunk string) error {
 			m.events <- outputMsg(chunk)
 			return nil
-		})
+		}
+		var err error
+		if ar, ok := m.runner.(attachmentRunner); ok && (att.PastedText != "" || len(att.Images) > 0) {
+			err = ar.RunWithAttachments(runCtx, m.state, input, att, onTool, onChunk)
+		} else {
+			err = m.runner.Run(runCtx, m.state, lineText, onTool, onChunk)
+		}
 		if err != nil {
 			m.events <- errMsg{err: err}
 			return
 		}
 		m.events <- doneMsg{}
-	}(value)
+	}(value, agent.Attachments{PastedText: pastedText, Images: images}, lineContent)
 	return m, m.startRenderTick()
 }
 
@@ -1274,7 +1341,7 @@ func (m Model) startCompact(value string, result slash.Result) (tea.Model, tea.C
 	m.closeSlashCompletion()
 	m.input.SetValue("")
 	if m.cfg.APIKey() == "" {
-		m.appendLine(session.Line{Type: "error", Content: "api_key not configured - set it in ~/.litecode/keys.json or env LITECODE_API_KEY"})
+		m.appendLine(session.Line{Type: "error", Content: "api_key not configured - set it in ~/.tinycode/keys.json or env TC_API_KEY"})
 		return m, nil
 	}
 	if len(m.state.Messages) == 0 {
@@ -1324,7 +1391,7 @@ func (m Model) handleSlashKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) View() string {
 	statusBar := m.renderStatusBar()
 
-	inputView := m.inputStyle().Render(m.input.View())
+	inputView := m.inputStyle().Render(m.renderInputView())
 
 	// Overlay mode — render overlay content + input
 	if m.overlay != overlayNone {
@@ -1451,11 +1518,14 @@ func buildSlashRender(suggestions []slash.Suggestion, selectedIndex int) string 
 	if len(suggestions) == 0 {
 		return ""
 	}
-	items := make([]string, 0, min(len(suggestions), maxSuggestions))
-	for i, suggestion := range suggestions {
-		if i >= maxSuggestions {
-			break
-		}
+	selectedIndex = max(0, min(selectedIndex, len(suggestions)-1))
+	// 滚动窗口：始终让选中项落在可见的 maxSuggestions 行内；光标越过底部后
+	// 窗口跟着下移，菜单随下箭头滚动而不是让光标跑出屏幕。
+	start := max(0, selectedIndex-maxSuggestions+1)
+	end := min(len(suggestions), start+maxSuggestions)
+	items := make([]string, 0, end-start)
+	for i := start; i < end; i++ {
+		suggestion := suggestions[i]
 		line := suggestion.Display
 		if suggestion.Description != "" {
 			line += " — " + suggestion.Description

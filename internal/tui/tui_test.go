@@ -12,11 +12,11 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"litecode/internal/agent"
-	"litecode/internal/config"
-	"litecode/internal/session"
-	"litecode/internal/slash"
-	"litecode/internal/tools"
+	"tinycode/internal/agent"
+	"tinycode/internal/config"
+	"tinycode/internal/session"
+	"tinycode/internal/slash"
+	"tinycode/internal/tools"
 )
 
 type stubRunner struct{}
@@ -176,7 +176,7 @@ func TestSlashCompletionEscCloses(t *testing.T) {
 	}
 }
 
-func TestSlashCompletionEnterRunsSelectedCommand(t *testing.T) {
+func TestSlashCompletionEnterWritesInputThenRuns(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	manager := newStubManager()
 	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
@@ -185,7 +185,8 @@ func TestSlashCompletionEnterRunsSelectedCommand(t *testing.T) {
 	if !model.slashOpen {
 		t.Fatal("expected slash completion to open")
 	}
-	// Suggestions sort alphabetically: /mcp (0), /memory (1), /mode (2), /model (3).
+	// Suggestions sort alphabetically: /mcp (0), /memories (1), /memory (2),
+	// /mode (3), /model (4).
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyDown})
 	next := updated.(Model)
 	if next.slashIndex != 1 {
@@ -201,7 +202,25 @@ func TestSlashCompletionEnterRunsSelectedCommand(t *testing.T) {
 	if next.slashIndex != 3 {
 		t.Fatalf("expected slashIndex 3 after third down arrow, got %d", next.slashIndex)
 	}
-	// Enter should run the highlighted command, not submit the raw "/m".
+	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyDown})
+	next = updated.(Model)
+	if next.slashIndex != 4 {
+		t.Fatalf("expected slashIndex 4 after fourth down arrow, got %d", next.slashIndex)
+	}
+	// First Enter only writes the highlighted command into the input box and
+	// waits for further typing — it must not submit/run anything yet.
+	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next = updated.(Model)
+	if next.overlay != overlayNone {
+		t.Fatalf("first Enter must not run command, got overlay %v", next.overlay)
+	}
+	if got := next.input.Value(); got != "/model" {
+		t.Fatalf("input after Enter = %q, want /model", got)
+	}
+	if next.slashOpen {
+		t.Fatal("popup should close once the command is filled in")
+	}
+	// Second Enter submits the now-complete command.
 	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	next = updated.(Model)
 	if next.overlay != overlayModel {

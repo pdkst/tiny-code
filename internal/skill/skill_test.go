@@ -56,9 +56,8 @@ func TestLoadFallsBackToDirName(t *testing.T) {
 }
 
 func TestDiscoverProjectShadowsUser(t *testing.T) {
-	// Discover reads the real user home, which we cannot redirect without
-	// touching the environment; the user dir likely does not exist in the
-	// sandbox, so project discovery alone must work.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	root := t.TempDir()
 	projectDir := ProjectDir(root)
 	writeSkill(t, projectDir, "alpha", "---\nname: alpha\ndescription: project alpha\n---\nproject body\n")
@@ -71,11 +70,8 @@ func TestDiscoverProjectShadowsUser(t *testing.T) {
 		t.Errorf("source = %q, want project", skills[0].Source)
 	}
 
-	// User-level skill with a different name is discovered alongside when the
-	// user dir is redirectable via HOME.
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	writeSkill(t, filepath.Join(home, ".litecode", "skills"), "beta", "---\nname: beta\ndescription: user beta\n---\nuser body\n")
+	// User-level skill with a different name is discovered alongside.
+	writeSkill(t, filepath.Join(home, ".tinycode", "skills"), "beta", "---\nname: beta\ndescription: user beta\n---\nuser body\n")
 	writeSkill(t, projectDir, "alpha", "---\nname: alpha\ndescription: project alpha wins\n---\nproject body\n")
 
 	skills = Discover(root)
@@ -94,7 +90,66 @@ func TestDiscoverProjectShadowsUser(t *testing.T) {
 	}
 }
 
+func TestDiscoverAgentsDirsAndPrecedence(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root := t.TempDir()
+
+	// User-level ~/.agents/skills and project-level .agents/skills are scanned.
+	writeSkill(t, filepath.Join(home, ".agents", "skills"), "user-agents", "---\nname: user-agents\ndescription: from ~/.agents\n---\nua body\n")
+	writeSkill(t, filepath.Join(root, ".agents", "skills"), "proj-agents", "---\nname: proj-agents\ndescription: from .agents\n---\npa body\n")
+
+	// Same-level .tinycode wins over .agents.
+	writeSkill(t, filepath.Join(home, ".agents", "skills"), "shared-user", "---\nname: shared-user\ndescription: user agents\n---\nbody\n")
+	writeSkill(t, filepath.Join(home, ".tinycode", "skills"), "shared-user", "---\nname: shared-user\ndescription: user tc\n---\nbody\n")
+	writeSkill(t, filepath.Join(root, ".agents", "skills"), "shared-proj", "---\nname: shared-proj\ndescription: project agents\n---\nbody\n")
+	writeSkill(t, filepath.Join(root, ".tinycode", "skills"), "shared-proj", "---\nname: shared-proj\ndescription: project tc\n---\nbody\n")
+
+	// Project (even .agents) wins over user (even .tinycode).
+	writeSkill(t, filepath.Join(home, ".tinycode", "skills"), "cross", "---\nname: cross\ndescription: user tc\n---\nbody\n")
+	writeSkill(t, filepath.Join(root, ".agents", "skills"), "cross", "---\nname: cross\ndescription: project agents\n---\nbody\n")
+
+	// Symlinked skill directories under .agents/skills are followed.
+	external := t.TempDir()
+	writeSkill(t, external, "linked", "---\nname: linked\ndescription: via symlink\n---\nlinked body\n")
+	if err := os.Symlink(filepath.Join(external, "linked"), filepath.Join(home, ".agents", "skills", "linked")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	skills := Discover(root)
+	want := map[string]struct {
+		desc, source string
+	}{
+		"cross":       {"project agents", "project"},
+		"linked":      {"via symlink", "user"},
+		"proj-agents": {"from .agents", "project"},
+		"shared-proj": {"project tc", "project"},
+		"shared-user": {"user tc", "user"},
+		"user-agents": {"from ~/.agents", "user"},
+	}
+	if len(skills) != len(want) {
+		t.Fatalf("skills = %+v, want %d entries", skills, len(want))
+	}
+	for i, s := range skills {
+		w, ok := want[s.Name]
+		if !ok {
+			t.Errorf("unexpected skill %q", s.Name)
+			continue
+		}
+		if s.Description != w.desc || s.Source != w.source {
+			t.Errorf("%s = (%q, %q), want (%q, %q)", s.Name, s.Description, s.Source, w.desc, w.source)
+		}
+		if i > 0 && skills[i-1].Name > s.Name {
+			t.Errorf("skills not sorted: %+v", skills)
+		}
+	}
+	if s, ok := Find(root, "linked"); !ok || !strings.Contains(s.Body, "linked body") {
+		t.Errorf("symlinked skill not loadable: %+v ok=%v", s, ok)
+	}
+}
+
 func TestDiscoverEmpty(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	if skills := Discover(t.TempDir()); len(skills) != 0 {
 		t.Errorf("skills = %+v, want none", skills)
 	}

@@ -23,8 +23,8 @@ const toolsOutput = `tools:
   搜索: grep glob
   执行: run_shell (! 前缀手动执行)
   委派: sub_agent (+ task_output 收取后台报告)
-  其他: todo_write web_fetch skill
-  动态: MCP 工具（/mcp 查看）、技能（/skill 查看）`
+  其他: todo_write web_fetch skill memory
+  动态: MCP 工具（/mcp 查看）、技能（/skill 查看）、记忆（/memories 查看）`
 
 func (c *ToolsCommand) Complete(input string) []Suggestion {
 	return nil

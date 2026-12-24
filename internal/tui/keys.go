@@ -7,15 +7,17 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"litecode/internal/safety"
-	"litecode/internal/session"
-	"litecode/internal/slash"
+	"tinycode/internal/safety"
+	"tinycode/internal/session"
+	"tinycode/internal/slash"
 )
 
 // --- normal key handling (no overlay active) ---
 
 func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
+	case tea.KeyCtrlV:
+		return m, clipboardPasteCmd()
 	case tea.KeyCtrlC:
 		return m, tea.Quit
 	case tea.KeyCtrlL:
@@ -52,8 +54,9 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		// Double-Esc clears the input (first Esc does nothing here).
 		now := time.Now()
-		if now.Sub(m.lastEscAt) < 500*time.Millisecond && strings.TrimSpace(m.input.Value()) != "" {
+		if now.Sub(m.lastEscAt) < 500*time.Millisecond && (strings.TrimSpace(m.input.Value()) != "" || len(m.attachments) > 0) {
 			m.input.SetValue("")
+			m.attachments = nil
 			m.historyIdx = len(m.history)
 		}
 		m.lastEscAt = now
@@ -96,7 +99,13 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// ctrl+k/u/w cut, ctrl+v paste, terminal-native copy via mouse selection).
 	// Only ↑/↓ and PgUp/PgDn are reserved above for history scrolling.
 	if msg.Type == tea.KeyRunes && msg.Paste {
-		msg.Runes = sanitizePastedRunes(msg.Runes)
+		// Some terminals forward an empty bracketed paste for clipboard images
+		// (Cmd+V / paste menu); fall back to reading the clipboard directly.
+		if len(msg.Runes) == 0 {
+			return m, clipboardPasteCmd()
+		}
+		// Bracketed paste becomes a pasted-text attachment chip.
+		return m, m.insertPastedText(string(msg.Runes))
 	}
 	// Strip SGR mouse-sequence remnants. When a mouse report (e.g. wheel
 	// "ESC[<64;156;19M") is split across reads — common over remote/relay
@@ -130,8 +139,30 @@ func (m Model) handleNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.mouseJunkActive = false // not a continuation after all
 		}
 	}
+	// Inline tokens (attachments and known skill mentions) behave as single
+	// elements: arrow keys jump across them and Backspace/Delete removes the
+	// whole token.
+	switch msg.Type {
+	case tea.KeyLeft:
+		if m.moveCursorAcrossToken(-1) {
+			return m, nil
+		}
+	case tea.KeyRight:
+		if m.moveCursorAcrossToken(1) {
+			return m, nil
+		}
+	case tea.KeyBackspace:
+		if m.deleteTokenBeforeCursor() {
+			return m, nil
+		}
+	case tea.KeyDelete:
+		if m.deleteTokenAfterCursor() {
+			return m, nil
+		}
+	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
+	m.syncAttachments()
 	m.refreshCompletion()
 	return m, cmd
 }
@@ -240,22 +271,6 @@ func stripOneMouse(s string, midSequence bool) (rest string, matched bool, termi
 	return "", true, false
 }
 
-// sanitizePastedRunes flattens a bracketed paste for the single-line input:
-// newlines/carriage returns become spaces and other control bytes are dropped,
-// so a multi-line paste can never garble the input box.
-func sanitizePastedRunes(runes []rune) []rune {
-	out := make([]rune, 0, len(runes))
-	for _, r := range runes {
-		switch {
-		case r == '\n' || r == '\r' || r == '\t':
-			out = append(out, ' ')
-		case r >= 0x20:
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
 // toggleMouse flips mouse capture: on = click/wheel interaction, off = the
 // terminal's native text selection and copy work again.
 func (m *Model) toggleMouse() tea.Cmd {
@@ -317,6 +332,7 @@ func (m *Model) handleHistoryUp() bool {
 		m.historyIdx--
 		m.input.SetValue(m.history[m.historyIdx])
 		m.input.CursorEnd()
+		m.syncAttachments()
 	}
 	return true
 }
@@ -334,19 +350,24 @@ func (m *Model) handleHistoryDown() bool {
 		m.input.SetValue(m.history[m.historyIdx])
 	}
 	m.input.CursorEnd()
+	m.syncAttachments()
 	return true
 }
 
 // --- Enter key handling ---
 
 func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
-	// Enter with the completion popup open commits the highlighted suggestion
-	// first, so "/m" + Enter runs the selected /mode or /model instead of
-	// submitting the raw prefix, and an @path mention completes before send.
+	// Enter with the completion popup open only commits the highlighted
+	// suggestion into the input box and waits for further typing — it never
+	// submits in the same keypress.
 	if m.slashOpen && len(m.slashSuggestions) > 0 {
 		m.applyCurrentSuggestion()
+		m.closeSlashCompletion()
+		return m, nil
 	}
-	emptyInput := strings.TrimSpace(m.input.Value()) == ""
+	m.syncAttachments()
+	value := m.plainInputValue()
+	emptyInput := value == "" && len(m.attachments) == 0
 	// Streaming thinking stays toggleable while the agent runs (this is when
 	// users most often want to hide the live thinking text or peek at it —
 	// it starts expanded, zcode style).
@@ -388,12 +409,12 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 		}
 	}
 
-	value := strings.TrimSpace(m.input.Value())
-
 	if m.busy {
 		// Queue submissions while the agent works (Claude Code semantics):
 		// they are sent one per finished turn instead of being dropped.
-		if value != "" {
+		if len(m.attachments) > 0 {
+			m.appendLine(session.Line{Type: "system", Content: "当前回合运行中，附件暂不支持排队，请等待回合结束"})
+		} else if value != "" {
 			m.queue = append(m.queue, value)
 			m.rememberInput(value)
 			m.appendLine(session.Line{Type: "system", Content: "已排队，当前回合结束后发送：" + value})
@@ -403,12 +424,12 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if value == "" {
+	if value == "" && len(m.attachments) == 0 {
 		return m, nil
 	}
 
-	// Handle slash commands
-	if strings.HasPrefix(value, "/") {
+	// Handle slash commands (only when no attachments ride along)
+	if len(m.attachments) == 0 && strings.HasPrefix(value, "/") {
 		result := slash.Handle(value, m.state.Mode)
 		if result.Handled {
 			return m.handleSlashResult(value, result)
@@ -416,7 +437,7 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 	}
 
 	// Regular input - run through agent
-	return m.startAgent(value)
+	return m.startAgent(value, m.attachments...)
 }
 
 // --- mouse handling ---
@@ -509,14 +530,9 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	case "fileview":
-		// Left of the split = filename zone: open the floating viewer.
-		// At or right of it: expand/collapse the output in place.
-		if msg.X-1 < target.splitX {
-			m.openFileView(target.lineIndex)
-		} else {
-			m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
-			m.updateViewportStreaming()
-		}
+		// Whole file card: open the diff/content in the right floating viewer
+		// (clicking the same card again closes it).
+		m.openFileView(target.lineIndex)
 		return m, nil
 	}
 	m.updateViewportStreaming()

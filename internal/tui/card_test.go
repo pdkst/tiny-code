@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"litecode/internal/session"
+	"tinycode/internal/session"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -177,4 +177,20 @@ func TestToolCardClickTogglesExpansion(t *testing.T) {
 
 func mouseClickAt(x, y int) tea.MouseMsg {
 	return tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: x, Y: y}
+}
+
+func TestEmptySessionShowsStartupPage(t *testing.T) {
+	model := newTestModel(t)
+	content := model.renderLines()
+	for _, want := range []string{"▀█▀ █ █▄ █", "本地 AI 编码搭档", "快速开始", "/help", "查看全部命令", "Enter 发送"} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("startup page missing %q:\n%s", want, content)
+		}
+	}
+	// 第一条消息落盘后启动页被会话流替换。
+	model.appendLine(session.Line{Type: "assistant", Content: "你好"})
+	content = model.renderLines()
+	if strings.Contains(content, "快速开始") {
+		t.Fatalf("startup page should disappear once the conversation starts:\n%s", content)
+	}
 }

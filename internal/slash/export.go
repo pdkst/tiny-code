@@ -30,10 +30,10 @@ func (c *ExportCommand) Handle(input string) Result {
 	return Result{Handled: true, Action: ActionExportSession, Data: target}
 }
 
-// defaultExportPath builds the default export path under .litecode/exports
+// defaultExportPath builds the default export path under .tinycode/exports
 // with a timestamped file name.
 func defaultExportPath() string {
-	return fmt.Sprintf(".litecode/exports/session-%s.md", time.Now().Format("20060102-150405"))
+	return fmt.Sprintf(".tinycode/exports/session-%s.md", time.Now().Format("20060102-150405"))
 }
 
 func (c *ExportCommand) Complete(input string) []Suggestion {

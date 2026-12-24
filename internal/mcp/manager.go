@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"litecode/internal/config"
-	"litecode/internal/logger"
+	"tinycode/internal/config"
+	"tinycode/internal/logger"
 )
 
 func seconds(n int) time.Duration {

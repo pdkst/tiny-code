@@ -83,7 +83,7 @@ func (c *MCPCommand) Handle(input string) Result {
 
 func formatMCPSummary(servers []MCPServerInfo) string {
 	if len(servers) == 0 {
-		return "no mcp servers configured — add them to ~/.litecode/mcp.json or .litecode/mcp.json"
+		return "no mcp servers configured — add them to ~/.tinycode/mcp.json or .tinycode/mcp.json"
 	}
 	lines := make([]string, 0, len(servers)+1)
 	lines = append(lines, "mcp servers:")

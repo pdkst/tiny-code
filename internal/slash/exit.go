@@ -1,11 +1,11 @@
 package slash
 
-// ExitCommand exits litecode.
+// ExitCommand exits tinycode.
 type ExitCommand struct{}
 
 func (c *ExitCommand) Name() string        { return "/exit" }
 func (c *ExitCommand) Usage() string       { return "/exit" }
-func (c *ExitCommand) Description() string { return "退出 litecode" }
+func (c *ExitCommand) Description() string { return "退出 tinycode" }
 func (c *ExitCommand) Aliases() []string   { return []string{"/q", "/quit"} }
 func (c *ExitCommand) Match(input string) bool {
 	return matchName(input, "/exit")

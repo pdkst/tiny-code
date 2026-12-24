@@ -20,7 +20,7 @@ import (
 // 运行中（StateRunning）头部状态变为星轨 spinner + 呼吸色「运行中」，实时
 // 时长由调用方刷新进 Duration；子任务类卡片设 Boxed 后头部外圈再套一个
 // 状态色方框（运行橙/失败红/完成紫），在会话流里一眼可辨。
-// 头部首行是点击展开/收起的命中区（SplitWidth 可把文件名区拆成独立命中带）。
+// 头部首行是点击展开/收起的命中区。
 
 // 卡片盒与子任务方框的默认配色。
 var (
@@ -125,12 +125,6 @@ func (c ToolCard) leftCore() string {
 	return left
 }
 
-// SplitWidth 返回头部左区（图标 动词 摘要）的显示宽度：文件卡用它把一行
-// 拆成「文件名区开查看器 / 其余区展开」两个点击带；非拆分卡返回 -1。
-func (c ToolCard) SplitWidth() int {
-	return Width(c.leftCore())
-}
-
 // headerRow 渲染常显头部行：执行时长跟在左侧摘要末尾，右对齐区只留状态
 // 与展开提示。
 func (c ToolCard) headerRow(width int) string {
@@ -147,11 +141,11 @@ func (c ToolCard) headerRow(width int) string {
 			right += " " + Hint(c.Hint)
 		}
 	case c.Stats != "":
-		chevron := "▾"
-		if !c.Expanded {
-			chevron = "▸ " + c.Stats
+		if c.Expanded {
+			right = Hint("▾")
+		} else {
+			right = Hint(c.Stats)
 		}
-		right = Hint(chevron)
 	case strings.TrimRight(c.Output, "\n") != "":
 		chevron := "▾"
 		if !c.Expanded {

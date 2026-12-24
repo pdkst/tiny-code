@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"litecode/internal/safety"
+	"tinycode/internal/safety"
 )
 
 // TestShellTimeoutKillsProcessGroup reproduces the frozen-UI bug: a command

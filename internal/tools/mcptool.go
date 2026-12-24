@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"litecode/internal/mcp"
+	"tinycode/internal/mcp"
 )
 
 // mcpToolName renders the registry name for one MCP tool: mcp__server__tool.

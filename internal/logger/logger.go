@@ -13,7 +13,7 @@ type Logger struct {
 }
 
 func New(root string, stdout bool) (*Logger, error) {
-	logPath := filepath.Join(root, ".litecode", "logs", "litecode.log")
+	logPath := filepath.Join(root, ".tinycode", "logs", "tinycode.log")
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create log directory: %w", err)
 	}
@@ -25,7 +25,7 @@ func New(root string, stdout bool) (*Logger, error) {
 	if stdout {
 		writer = io.MultiWriter(os.Stdout, file)
 	}
-	return &Logger{inner: log.New(writer, "litecode ", log.LstdFlags|log.Lmicroseconds)}, nil
+	return &Logger{inner: log.New(writer, "tinycode ", log.LstdFlags|log.Lmicroseconds)}, nil
 }
 
 func (l *Logger) Infof(format string, args ...any) {

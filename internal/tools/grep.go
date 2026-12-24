@@ -12,7 +12,7 @@ import (
 	"sort"
 	"strings"
 
-	"litecode/internal/safety"
+	"tinycode/internal/safety"
 )
 
 // maxGrepMatches caps grep output lines; larger result sets are truncated with

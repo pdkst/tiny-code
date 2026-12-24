@@ -26,7 +26,7 @@
 //     diff 渲染、渐变文字。无任何业务概念。
 //   - 组件层：tools.go 的工具元数据注册表（图标/动词/配色/摘要提取，可
 //     覆盖），card.go 的 ToolCard（含子任务方框变体与运行中动画）、
-//     FileCard、ChangesCard，以及 SelectList/Banner/StatusBar 等界面件。
+//     FileCard、ChangesCard、StartupPage（新窗口启动页），以及 SelectList/Banner/StatusBar 等界面件。
 //
 // 一个典型的会话渲染器把每条历史行映射成上面的组件入参，把当前 tick
 // 计数作为 frame 传入，就能得到与主流 coding agent 一致的阅读体验。

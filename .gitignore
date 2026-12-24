@@ -1,9 +1,12 @@
 .DS_Store
-.litecode/logs/
-.litecode/sessions/
-.litecode/state/
-.litecode/tmp-write-test.txt
-/litecode
+.tinycode/history/
+.tinycode/cache/
+.tinycode/attachments/
+.tinycode/logs/
+.tinycode/sessions/
+.tinycode/state/
+.tinycode/tmp-write-test.txt
+/tc
 dist/
 configs/config.json
 configs/keys.json

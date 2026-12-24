@@ -3,9 +3,9 @@ package tui
 import (
 	"encoding/json"
 
-	"litecode/internal/agent"
-	"litecode/internal/tools"
-	"litecode/pkg/uikit"
+	"tinycode/internal/agent"
+	"tinycode/internal/tools"
+	"tinycode/pkg/uikit"
 )
 
 // Workspace change tracking: file mutations observed through the file tools

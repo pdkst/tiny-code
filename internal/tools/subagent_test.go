@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"litecode/internal/safety"
+	"tinycode/internal/safety"
 )
 
 func TestSubAgentToolUsesDelegate(t *testing.T) {

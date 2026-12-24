@@ -14,12 +14,15 @@ type anthropicTool struct {
 }
 
 type anthropicContentBlock struct {
-	Type      string `json:"type"`
-	Text      string `json:"text,omitempty"`
-	Thinking  string `json:"thinking,omitempty"`
-	ID        string `json:"id,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Input     string `json:"input,omitempty"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Thinking string `json:"thinking,omitempty"`
+	ID       string `json:"id,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Input    string `json:"input,omitempty"`
+
+	// image fields
+	Source *anthropicImageSource `json:"source,omitempty"`
 
 	// tool_result fields
 	ToolUseID string `json:"tool_use_id,omitempty"`
@@ -27,16 +30,22 @@ type anthropicContentBlock struct {
 	IsError   bool   `json:"is_error,omitempty"`
 }
 
+type anthropicImageSource struct {
+	Type      string `json:"type"` // "base64"
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
 type anthropicMessage struct {
-	Role    string                `json:"role"`
+	Role    string                  `json:"role"`
 	Content []anthropicContentBlock `json:"content"`
 }
 
 // --- OpenAI wire format types ---
 
 type openAITool struct {
-	Type     string      `json:"type"`
-	Function openAIFunc  `json:"function"`
+	Type     string     `json:"type"`
+	Function openAIFunc `json:"function"`
 }
 
 type openAIFunc struct {
@@ -56,9 +65,19 @@ type openAIToolCall struct {
 
 type openAIMessage struct {
 	Role       string           `json:"role"`
-	Content    string           `json:"content,omitempty"`
+	Content    any              `json:"content,omitempty"`
 	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string           `json:"tool_call_id,omitempty"`
+}
+
+type openAIContentPart struct {
+	Type     string          `json:"type"` // "text" | "image_url"
+	Text     string          `json:"text,omitempty"`
+	ImageURL *openAIImageURL `json:"image_url,omitempty"`
+}
+
+type openAIImageURL struct {
+	URL string `json:"url"`
 }
 
 // --- Translation functions ---
@@ -94,6 +113,18 @@ func toAnthropicMessages(msgs []Message) []anthropicMessage {
 			switch block.Type {
 			case "text":
 				wire.Content = append(wire.Content, anthropicContentBlock{Type: "text", Text: block.Text})
+			case "image":
+				if block.Data == "" {
+					continue
+				}
+				wire.Content = append(wire.Content, anthropicContentBlock{
+					Type: "image",
+					Source: &anthropicImageSource{
+						Type:      "base64",
+						MediaType: block.MediaType,
+						Data:      block.Data,
+					},
+				})
 			case "tool_use":
 				wire.Content = append(wire.Content, anthropicContentBlock{Type: "tool_use", ID: block.ID, Name: block.Name, Input: block.Input})
 			case "tool_result":
@@ -172,15 +203,41 @@ func toOpenAIMessages(msgs []Message) []openAIMessage {
 			continue
 		}
 
-		// Plain text message
+		// Plain text message (or text + image content parts)
 		wire := openAIMessage{Role: msg.Role}
 		textParts := make([]string, 0)
+		var images []ContentBlock
 		for _, block := range msg.Content {
-			if block.Type == "text" && block.Text != "" {
-				textParts = append(textParts, block.Text)
+			switch block.Type {
+			case "text":
+				if block.Text != "" {
+					textParts = append(textParts, block.Text)
+				}
+			case "image":
+				if block.Data != "" {
+					images = append(images, block)
+				}
 			}
 		}
-		wire.Content = strings.Join(textParts, "")
+		if len(images) == 0 {
+			wire.Content = strings.Join(textParts, "")
+		} else {
+			parts := make([]openAIContentPart, 0, len(textParts)+len(images))
+			if text := strings.Join(textParts, ""); text != "" {
+				parts = append(parts, openAIContentPart{Type: "text", Text: text})
+			}
+			for _, img := range images {
+				mediaType := img.MediaType
+				if mediaType == "" {
+					mediaType = "image/png"
+				}
+				parts = append(parts, openAIContentPart{
+					Type:     "image_url",
+					ImageURL: &openAIImageURL{URL: "data:" + mediaType + ";base64," + img.Data},
+				})
+			}
+			wire.Content = parts
+		}
 		result = append(result, wire)
 	}
 	return result

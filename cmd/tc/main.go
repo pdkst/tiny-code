@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"os"
 
-	"litecode/internal/app"
-	"litecode/internal/cli"
-	"litecode/internal/tui"
-	"litecode/pkg/types"
+	"tinycode/internal/acp"
+	"tinycode/internal/app"
+	"tinycode/internal/cli"
+	"tinycode/internal/tui"
+	"tinycode/pkg/types"
 )
 
 func main() {
@@ -32,6 +33,15 @@ func main() {
 		os.Exit(1)
 	}
 	defer runtime.Close()
+	if opts.ACP {
+		// ACP mode speaks ndjson JSON-RPC on stdio; stdout is protocol-only.
+		if err := acp.Run(context.Background(), runtime); err != nil {
+			runtime.Close()
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := tui.Run(context.Background(), runtime.Agent, runtime.Manager, runtime.Store, runtime.Files, runtime.Session, runtime.Config, runtime.Todos); err != nil {
 		runtime.Close() // os.Exit skips deferred calls
 		fmt.Fprintln(os.Stderr, err)

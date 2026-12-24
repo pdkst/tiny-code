@@ -2,19 +2,22 @@ package agent
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"litecode/internal/config"
-	"litecode/internal/llm"
-	"litecode/internal/logger"
-	"litecode/internal/session"
-	"litecode/internal/tools"
+	"tinycode/internal/config"
+	"tinycode/internal/llm"
+	"tinycode/internal/logger"
+	"tinycode/internal/session"
+	"tinycode/internal/skill"
+	"tinycode/internal/tools"
 )
 
 type Dependencies struct {
@@ -97,6 +100,10 @@ type SubAgentEvent struct {
 // subAgentEventPrefix marks emit chunks that carry a sub-agent progress event.
 const subAgentEventPrefix = "\x00subagent:"
 
+// SubAgentEventPrefix exposes the marker for consumers of the emit channel
+// (line mode, ACP) that need to recognize and strip sub-agent events.
+func SubAgentEventPrefix() string { return subAgentEventPrefix }
+
 // toolTimeout bounds a single tool execution so a hung tool (shell children
 // holding pipes, a stuck MCP server) can never stall the whole run; sub-agent
 // delegations run longer because they contain a whole agentic loop.
@@ -115,7 +122,20 @@ func New(deps Dependencies) *Agent {
 	return &Agent{deps: deps, systemPrompt: config.DefaultSystemPrompt}
 }
 
+// Attachments carries extra user inputs that ride along with a prompt:
+// clipboard-pasted text blocks (appended verbatim, never scanned for @/$
+// mentions) and clipboard-pasted images (loaded from disk into image blocks).
+type Attachments struct {
+	PastedText string
+	Images     []session.ImageAttachment
+}
+
 func (a *Agent) Run(ctx context.Context, state *session.State, input string, onTool func(ToolCall), emit func(string) error) error {
+	return a.RunWithAttachments(ctx, state, input, Attachments{}, onTool, emit)
+}
+
+// RunWithAttachments is Run plus pasted-text/image attachments.
+func (a *Agent) RunWithAttachments(ctx context.Context, state *session.State, input string, att Attachments, onTool func(ToolCall), emit func(string) error) error {
 	// Backward-compatible: @-prefix / !-prefix manual tool invocations run the
 	// tool directly with the raw input; everything else goes through the
 	// agentic loop with @file mentions expanded into quoted file content.
@@ -131,9 +151,90 @@ func (a *Agent) Run(ctx context.Context, state *session.State, input string, onT
 	}
 
 	expanded := a.expandMentions(input)
-	state.Append("user", expanded)
+	expanded = a.expandSkillMentions(input, expanded)
+	if strings.TrimSpace(att.PastedText) != "" {
+		if strings.TrimSpace(expanded) != "" {
+			expanded += "\n\n"
+		}
+		expanded += strings.TrimSpace(att.PastedText)
+	}
+	images, notes := loadImageAttachments(state.Workspace, att.Images)
+	if len(notes) > 0 {
+		if strings.TrimSpace(expanded) != "" {
+			expanded += "\n\n"
+		}
+		expanded += strings.Join(notes, "\n")
+	}
+	state.AppendWithImages("user", expanded, images)
 
 	return a.runAgenticLoop(ctx, state, onTool, emit)
+}
+
+// Image limits keep one message from blowing up the request payload.
+const (
+	maxImagesPerMessage = 4
+	maxImageBytes       = 10 << 20 // 10 MB per image
+)
+
+// loadImageAttachments reads image files into base64 content blocks, returning
+// the loaded attachments plus inline notes for images that could not be used.
+func loadImageAttachments(workspace string, images []session.ImageAttachment) ([]session.ImageAttachment, []string) {
+	if len(images) == 0 {
+		return nil, nil
+	}
+	var loaded []session.ImageAttachment
+	var notes []string
+	for _, img := range images {
+		name := img.Name
+		if name == "" {
+			name = filepath.Base(img.Path)
+		}
+		if len(loaded) >= maxImagesPerMessage {
+			notes = append(notes, "[图片 "+name+" 未附加：单条消息最多 "+fmt.Sprint(maxImagesPerMessage)+" 张图片]")
+			continue
+		}
+		path := img.Path
+		if !filepath.IsAbs(path) && workspace != "" {
+			path = filepath.Join(workspace, path)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			notes = append(notes, "[图片 "+name+" 读取失败: "+err.Error()+"]")
+			continue
+		}
+		if len(data) == 0 {
+			notes = append(notes, "[图片 "+name+" 为空文件，已跳过]")
+			continue
+		}
+		if len(data) > maxImageBytes {
+			notes = append(notes, "[图片 "+name+" 超过 10MB，已跳过]")
+			continue
+		}
+		mediaType := img.MediaType
+		if mediaType == "" {
+			mediaType = imageMediaType(path)
+		}
+		loaded = append(loaded, session.ImageAttachment{
+			Name:      name,
+			MediaType: mediaType,
+			Path:      img.Path,
+			Data:      base64.StdEncoding.EncodeToString(data),
+		})
+	}
+	return loaded, notes
+}
+
+func imageMediaType(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	default:
+		return "image/png"
+	}
 }
 
 // manualToolWords are the @-prefixed direct tool invocations; @ tokens that
@@ -204,6 +305,54 @@ func (a *Agent) expandMentions(input string) string {
 		}
 		content = truncateMentionContent(content)
 		fmt.Fprintf(&b, "\n\n[引用文件 %s]\n%s\n[/引用文件]", m[1], content)
+	}
+	return b.String()
+}
+
+// skillMentionRe matches $name / ¥name tokens in normal messages (both
+// symbols trigger skill references: ¥ is Shift+4 under a Chinese IME).
+var skillMentionRe = regexp.MustCompile(`(?:^|\s)[$¥]([\w.\-/]+)`)
+
+// maxSkillMentions caps how many distinct skills one message can pull in.
+const maxSkillMentions = 4
+
+// expandSkillMentions appends the instructions of every $skill / ¥skill token
+// that names an existing skill to the already-expanded message. Unknown tokens
+// (e.g. prices like "$100") are left untouched with no error note.
+func (a *Agent) expandSkillMentions(input, base string) string {
+	matches := skillMentionRe.FindAllStringSubmatch(input, -1)
+	if len(matches) == 0 {
+		return base
+	}
+	workspace := ""
+	if a.deps.Files != nil {
+		workspace = a.deps.Files.Workspace()
+	}
+	var b strings.Builder
+	b.WriteString(base)
+	seen := map[string]bool{}
+	for _, m := range matches {
+		name := m[1]
+		if seen[name] {
+			continue
+		}
+		s, ok := skill.Find(workspace, name)
+		if !ok {
+			continue // not a skill: treat as literal text (e.g. $100)
+		}
+		if len(seen) >= maxSkillMentions {
+			b.WriteString("\n\n[引用技能过多，仅展开前 " + fmt.Sprint(maxSkillMentions) + " 个]")
+			break
+		}
+		seen[name] = true
+		var body strings.Builder
+		body.WriteString("# Skill: " + s.Name + "\n")
+		if s.Description != "" {
+			body.WriteString(s.Description + "\n")
+		}
+		body.WriteString("\n" + s.Body)
+		content := truncateMentionContent(body.String())
+		fmt.Fprintf(&b, "\n\n[引用技能 %s]\n%s\n[/引用技能]", s.Name, content)
 	}
 	return b.String()
 }
@@ -687,6 +836,27 @@ func toLLMMessages(messages []session.Message) []llm.Message {
 		if msg.ToolResult != nil {
 			result = append(result, llm.ToolResultMessage(msg.ToolResult.ToolUseID, msg.ToolResult.Content, msg.ToolResult.IsError))
 			continue
+		}
+		// User message with image attachments: text block + image blocks
+		if len(msg.Images) > 0 {
+			blocks := make([]llm.ContentBlock, 0, len(msg.Images)+1)
+			if msg.Content != "" {
+				blocks = append(blocks, llm.ContentBlock{Type: "text", Text: msg.Content})
+			}
+			for _, img := range msg.Images {
+				if img.Data == "" {
+					continue
+				}
+				mediaType := img.MediaType
+				if mediaType == "" {
+					mediaType = imageMediaType(img.Path)
+				}
+				blocks = append(blocks, llm.ContentBlock{Type: "image", MediaType: mediaType, Data: img.Data})
+			}
+			if len(blocks) > 0 {
+				result = append(result, llm.Message{Role: msg.Role, Content: blocks})
+				continue
+			}
 		}
 		// Plain text message
 		result = append(result, llm.TextMessage(msg.Role, msg.Content))

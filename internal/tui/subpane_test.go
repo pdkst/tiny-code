@@ -8,8 +8,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"litecode/internal/agent"
-	"litecode/internal/session"
+	"tinycode/internal/agent"
+	"tinycode/internal/session"
 )
 
 func newTestModel(t *testing.T) Model {
@@ -541,21 +541,60 @@ func TestPaneToggleKeepsScrollPosition(t *testing.T) {
 	}
 }
 
-func TestPasteIsSanitizedIntoSingleLine(t *testing.T) {
+func TestPasteTextBecomesAttachment(t *testing.T) {
 	model := newTestModel(t)
-	paste := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("line1\nline2\r\nline3\x07"), Paste: true}
+	// Any bracketed paste becomes a pasted-text attachment, even single-line.
+	paste := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("hello\x07world\n"), Paste: true}
 	updated, _ := model.Update(paste)
 	model = updated.(Model)
-	if got := model.input.Value(); got != "line1 line2  line3" {
-		t.Fatalf("paste not sanitized: %q", got)
+	if got := model.input.Value(); got != "[Pasted text #1 +1 lines]" {
+		t.Fatalf("pasted text should become inline marker, got %q", got)
 	}
-	// Cursor stays editable: Home moves to line start, typing inserts there.
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyHome})
-	model = updated.(Model)
+	if len(model.attachments) != 1 || model.attachments[0].kind != "text" || model.attachments[0].lines != 1 {
+		t.Fatalf("expected one 1-line text attachment, got %+v", model.attachments)
+	}
+	if model.attachments[0].text != "helloworld" {
+		t.Fatalf("pasted text = %q", model.attachments[0].text)
+	}
+	if !strings.Contains(model.renderInputView(), "[Pasted text #1 +1 lines]") {
+		t.Fatalf("input view should contain pasted marker: %q", model.renderInputView())
+	}
+
+	// Typing still works normally after the inline marker.
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("X")})
 	model = updated.(Model)
-	if got := model.input.Value(); got != "Xline1 line2  line3" {
-		t.Fatalf("cursor editing broken after paste: %q", got)
+	if got := model.input.Value(); got != "[Pasted text #1 +1 lines]X" {
+		t.Fatalf("typing after paste = %q", got)
+	}
+
+	// Multi-line paste becomes another 3-line attachment.
+	model.input.SetValue("")
+	model.attachments = nil
+	model.attachSeq = 0
+	paste = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("line1\nline2\r\nline3"), Paste: true}
+	updated, _ = model.Update(paste)
+	model = updated.(Model)
+	if got := model.input.Value(); got != "[Pasted text #1 +3 lines]" {
+		t.Fatalf("multi-line paste marker = %q", got)
+	}
+	if len(model.attachments) != 1 || model.attachments[0].kind != "text" || model.attachments[0].lines != 3 {
+		t.Fatalf("expected one 3-line text attachment, got %+v", model.attachments)
+	}
+	if !strings.Contains(model.renderInputView(), "[Pasted text #1 +3 lines]") {
+		t.Fatalf("input view should contain pasted marker: %q", model.renderInputView())
+	}
+	if !strings.Contains(model.attachments[0].text, "line1\nline2\nline3") {
+		t.Fatalf("pasted text not preserved: %q", model.attachments[0].text)
+	}
+
+	// Backspace removes the inline marker and the attachment as one element.
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	model = updated.(Model)
+	if len(model.attachments) != 0 {
+		t.Fatalf("backspace should remove attachment: %+v", model.attachments)
+	}
+	if got := model.input.Value(); got != "" {
+		t.Fatalf("backspace should remove inline marker: %q", got)
 	}
 }
 
@@ -622,6 +661,12 @@ func TestMouseToggleCommand(t *testing.T) {
 	}
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/mouse")})
 	model = updated.(Model)
+	// First Enter completes "/mouse" into the input; second Enter runs it.
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(Model)
+	if !model.mouseEnabled || model.input.Value() != "/mouse" {
+		t.Fatalf("/mouse should be filled into input first: enabled=%v input=%q", model.mouseEnabled, model.input.Value())
+	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(Model)
 	if model.mouseEnabled {
@@ -635,6 +680,8 @@ func TestMouseToggleCommand(t *testing.T) {
 	model = updated.(Model)
 	// Toggling back on re-enables.
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/mouse")})
+	model = updated.(Model)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(Model)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(Model)
