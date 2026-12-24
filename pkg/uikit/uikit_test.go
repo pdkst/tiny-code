@@ -327,6 +327,44 @@ func TestToolCardCollapsedAndExpanded(t *testing.T) {
 	}
 }
 
+func TestLeftRowKeepsStatusBesideContent(t *testing.T) {
+	row := LeftRow("ab", "cd", 20)
+	if row != "ab cd" {
+		t.Fatalf("LeftRow = %q, want compact left-aligned row", row)
+	}
+	if strings.Contains(row, "·") {
+		t.Fatalf("LeftRow must not insert leader dots: %q", row)
+	}
+	tight := LeftRow(strings.Repeat("x", 30), "y", 10)
+	if got := Width(tight); got > 10 {
+		t.Fatalf("overflow LeftRow should clamp to width: %d", got)
+	}
+	if !strings.HasSuffix(tight, "y") {
+		t.Fatalf("overflow LeftRow should keep the status: %q", tight)
+	}
+}
+
+func TestToolCardStatsBeforeDuration(t *testing.T) {
+	card := ToolCard{
+		Icon: "✎", Verb: "写入", Summary: "OrderFacadeImpl.java",
+		Stats: StatBadge(1, 1), Duration: "0s", Output: "--- a/f\n+++ b/f\n-old\n+new", Width: 80,
+	}
+	row := plain(card.View())
+	stats, dur := strings.Index(row, "+1"), strings.Index(row, "0s")
+	if stats < 0 || dur < 0 {
+		t.Fatalf("missing stats/duration: %q", row)
+	}
+	if strings.Contains(row, "·") {
+		t.Fatalf("header must not use middle-dot separators: %q", row)
+	}
+	if !(stats < dur) {
+		t.Fatalf("stats should sit before duration on the left: %q", row)
+	}
+	if strings.Contains(row, "▸") || !strings.HasSuffix(strings.TrimSpace(row), "✓") {
+		t.Fatalf("status should trail the left-aligned summary: %q", row)
+	}
+}
+
 func TestToolCardRunningAnimates(t *testing.T) {
 	card := ToolCard{Icon: "◈", Verb: "子任务", Summary: "scan",
 		State: StateRunning, Duration: "5s", Width: 60, Hint: "⤢ 实时"}

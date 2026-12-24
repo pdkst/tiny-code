@@ -10,6 +10,7 @@ import (
 	"tinycode/internal/agent"
 	"tinycode/internal/session"
 	"tinycode/internal/tools"
+	"tinycode/pkg/uikit"
 )
 
 func TestWorkspaceChangesSummarizedAfterDone(t *testing.T) {
@@ -198,28 +199,47 @@ func cardTail(s string, n int) string {
 }
 
 func TestThinkingHeaderShowsDuration(t *testing.T) {
+	// Default: the overall process fold is collapsed, the final answer stays
+	// outside, and thinking is hidden.
 	content := renderConversation(convView{
 		lines: []session.Line{{Type: "assistant", Content: "answer", Thinking: "thought", Duration: "1500ms"}},
 		width: 80,
-		md:    &mdState{},
+		md:    &uikit.Markdown{},
 	})
-	if !strings.Contains(content, "▾ 思考 · 持续了 2 秒") {
-		t.Fatalf("thinking header should show the persisted duration:\n%s", content)
+	if !strings.Contains(content, "▸ 执行过程 · 思考 1") {
+		t.Fatalf("process fold header missing:\n%s", content)
 	}
-	if !strings.Contains(content, "thought") {
-		t.Fatalf("thinking content must be visible by default:\n%s", content)
+	if !strings.Contains(content, "answer") {
+		t.Fatalf("final answer must stay outside the fold:\n%s", content)
+	}
+	if strings.Contains(content, "thought") {
+		t.Fatalf("thinking content must be collapsed by default:\n%s", content)
 	}
 
-	collapsed := renderConversation(convView{
-		lines:             []session.Line{{Type: "assistant", Content: "answer", Thinking: "thought", Duration: "1500ms"}},
-		collapsedThinking: map[int]bool{0: true},
-		width:             80,
-		md:                &mdState{},
+	expandedFold := renderConversation(convView{
+		lines:           []session.Line{{Type: "assistant", Content: "answer", Thinking: "thought", Duration: "1500ms"}},
+		expandedProcess: map[int]bool{0: true},
+		width:           80,
+		md:              &uikit.Markdown{},
 	})
-	if !strings.Contains(collapsed, "▸ 思考 · 持续了 2 秒") {
-		t.Fatalf("collapsed thinking header must keep the duration:\n%s", collapsed)
+	if !strings.Contains(expandedFold, "▸ 思考 · 持续了 2 秒") {
+		t.Fatalf("collapsed thinking header should keep the persisted duration:\n%s", expandedFold)
 	}
-	if strings.Contains(collapsed, "thought") {
-		t.Fatalf("collapsed thinking content must be hidden:\n%s", collapsed)
+	if strings.Contains(expandedFold, "thought") {
+		t.Fatalf("thinking content must stay hidden until expanded:\n%s", expandedFold)
+	}
+
+	expandedThinking := renderConversation(convView{
+		lines:            []session.Line{{Type: "assistant", Content: "answer", Thinking: "thought", Duration: "1500ms"}},
+		expandedProcess:  map[int]bool{0: true},
+		expandedThinking: map[int]bool{0: true},
+		width:            80,
+		md:               &uikit.Markdown{},
+	})
+	if !strings.Contains(expandedThinking, "▾ 思考 · 持续了 2 秒") {
+		t.Fatalf("expanded thinking header must render:\n%s", expandedThinking)
+	}
+	if !strings.Contains(expandedThinking, "thought") {
+		t.Fatalf("expanded thinking content must be visible:\n%s", expandedThinking)
 	}
 }

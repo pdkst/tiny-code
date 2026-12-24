@@ -171,6 +171,32 @@ func (r *Registry) Commands() []CommandDef {
 	return defs
 }
 
+// commandTakesArgs reports whether a command accepts arguments based on its
+// Usage string (e.g. "/mode <…>" or "/models [save]"). Built-ins without any
+// argument part have a single-token usage.
+func commandTakesArgs(cmd Command) bool {
+	if cmd == nil {
+		return false
+	}
+	usage := strings.TrimSpace(cmd.Usage())
+	if usage == "" {
+		return false
+	}
+	fields := strings.Fields(usage)
+	return len(fields) > 1
+}
+
+// TakesArgs reports whether the named slash command (or alias) accepts
+// arguments. Commands that take none can be executed immediately from the
+// completion popup instead of only filling the input box first.
+func (r *Registry) TakesArgs(name string) bool {
+	cmd := r.resolve(strings.TrimSpace(name))
+	if cmd == nil {
+		return false
+	}
+	return commandTakesArgs(cmd)
+}
+
 // ApplySuggestion applies a suggestion to the current input.
 func (r *Registry) ApplySuggestion(input string, suggestion Suggestion) string {
 	trimmed := strings.TrimSpace(input)
@@ -187,8 +213,9 @@ func (r *Registry) ApplySuggestion(input string, suggestion Suggestion) string {
 	if aliasTarget, ok := r.aliases[suggestion.Value]; ok {
 		canonical = aliasTarget
 	}
-	// Commands that take arguments need a trailing space after the name
-	if cmd, ok := r.commands[canonical]; ok && strings.Contains(cmd.Usage(), "<") {
+	// Commands that take arguments (required or optional) need a trailing
+	// space after the name so the user can keep typing the argument.
+	if cmd, ok := r.commands[canonical]; ok && commandTakesArgs(cmd) {
 		return canonical + " "
 	}
 	return canonical

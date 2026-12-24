@@ -70,17 +70,19 @@ func TestToolCardFailedStyleAndStatus(t *testing.T) {
 }
 
 // TestToolCardDurationSitsAtSummaryEnd verifies the header layout: the
-// execution duration belongs to the left summary ("消息末尾"), left of the
-// fill dots — not in the right-aligned status zone.
+// execution duration belongs to the left summary ("消息末尾"), and the header
+// stays compact on the left without middle-dot leader separators.
 func TestToolCardDurationSitsAtSummaryEnd(t *testing.T) {
 	card := toolCard{
 		Name: "run_shell", Input: `{"command":"git status"}`,
 		Output: "M README.md", Duration: "1.523s", Width: 60,
 	}.View()
 	dur := strings.Index(card, "1.5s")
-	dots := strings.Index(card, "···")
-	if dur < 0 || dots < 0 || dur > dots {
-		t.Fatalf("duration should sit left of the fill dots:\n%s", card)
+	if dur < 0 {
+		t.Fatalf("duration missing from card:\n%s", card)
+	}
+	if strings.Contains(card, "···") || strings.Contains(card, "· ") {
+		t.Fatalf("card header must not use middle-dot separators:\n%s", card)
 	}
 	running := toolCard{
 		Name: "sub_agent", Input: `{"task":"scan"}`,
@@ -151,6 +153,7 @@ func TestToolCardClickTogglesExpansion(t *testing.T) {
 		ToolInput:  `{"command":"ls"}`,
 		ToolOutput: "l1\nl2\nl3\nl4\nl5\nl6\nl7",
 	})
+	expandAllProcessFolds(&model)
 	content := model.renderLines()
 	row := -1
 	for i, l := range strings.Split(content, "\n") {

@@ -23,6 +23,11 @@ func ApplySuggestion(input string, suggestion Suggestion) string {
 	return defaultRegistry.ApplySuggestion(input, suggestion)
 }
 
+// TakesArgs reports whether the named slash command accepts arguments.
+func TakesArgs(name string) bool {
+	return defaultRegistry.TakesArgs(name)
+}
+
 // SetSkillProvider attaches the live skill listing to the /skill command.
 // Call once at bootstrap; passing nil leaves the command unconfigured.
 func SetSkillProvider(p SkillProvider) {

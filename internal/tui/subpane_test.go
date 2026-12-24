@@ -87,6 +87,11 @@ func TestFlushDoesNotPaintTurnTwice(t *testing.T) {
 	if got := strings.Count(model.lastViewport, "HELLO"); got != 1 {
 		t.Fatalf("flushed turn painted %d times in the final frame:\n%s", got, model.lastViewport)
 	}
+	// Thinking is folded by default; expand the process fold and thinking block
+	// to verify the flushed history line paints it exactly once.
+	model.expandedProcess[0] = true
+	model.expandedThinking[0] = true
+	model.updateViewport()
 	if got := strings.Count(model.lastViewport, "THINKING"); got != 1 {
 		t.Fatalf("flushed thinking painted %d times in the final frame:\n%s", got, model.lastViewport)
 	}
@@ -107,6 +112,7 @@ func TestSubAgentToolLineClickOpensPane(t *testing.T) {
 	if got := model.subAgentByLine[lineIdx]; got != "sub-1" {
 		t.Fatalf("sub_agent line not linked, got %q", got)
 	}
+	expandAllProcessFolds(&model)
 	var clickRow int
 	found := false
 	for i, l := range strings.Split(model.renderLines(), "\n") {
@@ -146,6 +152,7 @@ func TestSubAgentOverlayFloatsWithCloseChip(t *testing.T) {
 	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"done"`)))
 	updated, _ := model.Update(toolMsg{call: agent.ToolCall{Name: "sub_agent", Input: `{"task":"scan"}`, Output: "report", SubAgentID: "sub-1"}})
 	model = updated.(Model)
+	expandAllProcessFolds(&model)
 
 	content := model.renderLines()
 	row := -1
@@ -204,6 +211,7 @@ func TestTaskOutputRendersAsSameAgent(t *testing.T) {
 		Output: "task sub-1 completed:\n最终报告", Succeeded: true,
 	}})
 	model = updated.(Model)
+	expandAllProcessFolds(&model)
 
 	content := model.renderLines()
 	if got := strings.Count(content, "explorer · 扫描代码"); got < 2 {
@@ -211,7 +219,7 @@ func TestTaskOutputRendersAsSameAgent(t *testing.T) {
 	}
 	row := -1
 	for i, l := range strings.Split(content, "\n") {
-		if strings.Contains(l, "子任务") {
+		if strings.Contains(l, "◈ 子任务") {
 			row = i // last one = the result card
 		}
 	}
@@ -249,6 +257,7 @@ func TestHistoryReloadSeedsResultModal(t *testing.T) {
 		ToolOutput: "task sub-9 completed:\n这是完整报告",
 		Duration:   "1.2s",
 	})
+	expandAllProcessFolds(&model)
 	content := model.renderLines()
 	var rows []int
 	for i, l := range strings.Split(content, "\n") {
@@ -308,6 +317,7 @@ func TestLegacyLinesStillOpenModal(t *testing.T) {
 		ToolInput:  `{"task":"旧同步任务"}`,
 		ToolOutput: "旧同步报告内容",
 	})
+	expandAllProcessFolds(&model)
 	content := model.renderLines()
 	if got := strings.Count(content, "scout · 旧后台任务"); got < 2 {
 		t.Fatalf("legacy dispatch and result cards should share the agent summary, got %d:\n%s", got, content)
@@ -502,9 +512,10 @@ func TestPaneToggleKeepsScrollPosition(t *testing.T) {
 	model.Update(outputMsg("\x00subagent:" + subEventJSON(`"kind":"done"`)))
 	updated, _ := model.Update(toolMsg{call: agent.ToolCall{Name: "sub_agent", Input: `{"task":"scan"}`, Output: "report", SubAgentID: "sub-1"}})
 	model = updated.(Model)
-	// The collapsed card is a single row; add a trailing line so scrolling up
-	// one line keeps the card itself on screen.
-	model.appendLine(session.Line{Type: "assistant", Content: "trailing line"})
+	// Keep the tool card visible: expand its turn's process fold and add a
+	// trailing user line so scrolling up one line still leaves the card on screen.
+	model.appendLine(session.Line{Type: "user", Content: "trailing line"})
+	expandAllProcessFolds(&model)
 	content := model.renderLines()
 	row := -1
 	for i, l := range strings.Split(content, "\n") {
@@ -661,16 +672,11 @@ func TestMouseToggleCommand(t *testing.T) {
 	}
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/mouse")})
 	model = updated.(Model)
-	// First Enter completes "/mouse" into the input; second Enter runs it.
+	// /mouse takes no arguments, so one Enter runs it directly.
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(Model)
-	if !model.mouseEnabled || model.input.Value() != "/mouse" {
-		t.Fatalf("/mouse should be filled into input first: enabled=%v input=%q", model.mouseEnabled, model.input.Value())
-	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	model = updated.(Model)
-	if model.mouseEnabled {
-		t.Fatal("/mouse should disable mouse capture")
+	if model.mouseEnabled || model.input.Value() != "" {
+		t.Fatalf("/mouse should execute directly: enabled=%v input=%q", model.mouseEnabled, model.input.Value())
 	}
 	if !strings.Contains(model.status, "mouse=off") {
 		t.Fatalf("status should show mouse=off: %q", model.status)
@@ -680,8 +686,6 @@ func TestMouseToggleCommand(t *testing.T) {
 	model = updated.(Model)
 	// Toggling back on re-enables.
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/mouse")})
-	model = updated.(Model)
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(Model)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(Model)
@@ -799,8 +803,10 @@ func TestHistoryReloadSeedsFullTrace(t *testing.T) {
 	if pane.lines[2].ToolName != "grep" || pane.lines[2].ToolOutput != "a.go:10" {
 		t.Fatalf("tool node not restored: %+v", pane.lines[2])
 	}
-	// 渲染层应把还原的节点真正画出来（思考块 + 工具卡；工具卡折叠态显示
-	// 动词摘要与行数提示，展开才见输出）。
+	// 渲染层应把还原的节点真正画出来（展开过程折叠与思考块后可见思考内容 +
+	// 工具卡；工具卡折叠态显示动词摘要与行数提示，展开才见输出）。
+	pane.expandedProcess[0] = true
+	pane.expandedThinking[1] = true
 	content := renderConversation(pane.view(80))
 	if !strings.Contains(content, "先看目录结构") || !strings.Contains(content, "搜索") {
 		t.Fatalf("restored nodes not rendered:\n%s", content)

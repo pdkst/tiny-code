@@ -94,6 +94,22 @@ func Visible(s string, pos int) string {
 // Width 返回 s 的显示宽度（ANSI 感知）。
 func Width(s string) int { return lipgloss.Width(s) }
 
+// Rows 返回 s 在给定宽度下软换行后占用的终端行数（按 \n 分段，ANSI 与
+// CJK 宽字符经 lipgloss 度量）。调用方用它计算点击热区对应的真实屏幕行，
+// width<=0 时每个换行段计一行。
+func Rows(s string, width int) int {
+	rows := 0
+	for _, seg := range strings.Split(s, "\n") {
+		if width <= 0 || lipgloss.Width(seg) <= width {
+			rows++
+			continue
+		}
+		wrapped := lipgloss.NewStyle().Width(width).MaxWidth(width).Render(seg)
+		rows += strings.Count(wrapped, "\n") + 1
+	}
+	return rows
+}
+
 // itoa 避免在热路径上为 strconv 分配接口。
 func itoa(n int) string {
 	if n == 0 {

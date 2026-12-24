@@ -54,6 +54,16 @@ type stubManager struct {
 	lines    []session.Line
 }
 
+func expandAllProcessFolds(m *Model) {
+	lines := m.manager.CurrentLines()
+	for _, seg := range splitConvSegments(lines) {
+		if !seg.single && turnHasProcess(lines, seg.start, seg.end) {
+			m.expandedProcess[seg.start] = true
+		}
+	}
+	m.updateViewport()
+}
+
 func newStubManager() *stubManager {
 	return &stubManager{
 		current: &session.Session{ID: "test-session", Mode: "read", Model: "test-model"},
@@ -176,7 +186,7 @@ func TestSlashCompletionEscCloses(t *testing.T) {
 	}
 }
 
-func TestSlashCompletionEnterWritesInputThenRuns(t *testing.T) {
+func TestSlashCompletionEnterExecutesNoArgCommand(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	manager := newStubManager()
 	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
@@ -207,27 +217,67 @@ func TestSlashCompletionEnterWritesInputThenRuns(t *testing.T) {
 	if next.slashIndex != 4 {
 		t.Fatalf("expected slashIndex 4 after fourth down arrow, got %d", next.slashIndex)
 	}
-	// First Enter only writes the highlighted command into the input box and
-	// waits for further typing — it must not submit/run anything yet.
-	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	next = updated.(Model)
-	if next.overlay != overlayNone {
-		t.Fatalf("first Enter must not run command, got overlay %v", next.overlay)
-	}
-	if got := next.input.Value(); got != "/model" {
-		t.Fatalf("input after Enter = %q, want /model", got)
-	}
-	if next.slashOpen {
-		t.Fatal("popup should close once the command is filled in")
-	}
-	// Second Enter submits the now-complete command.
+	// /model takes no arguments, so Enter enters the command directly instead
+	// of only writing "/model" into the input box for a second Enter.
 	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	next = updated.(Model)
 	if next.overlay != overlayModel {
-		t.Fatalf("expected model overlay to open, got overlay %v", next.overlay)
+		t.Fatalf("expected model overlay to open directly, got overlay %v", next.overlay)
 	}
 	if next.input.Value() != "" {
 		t.Fatalf("expected input cleared after command ran, got %q", next.input.Value())
+	}
+	if next.slashOpen {
+		t.Fatal("popup should close after executing command")
+	}
+}
+
+func TestSlashCompletionEnterKeepsArgCommandInInput(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
+	model.input.SetValue("/mo")
+	model.refreshCompletion()
+	if !model.slashOpen || len(model.slashSuggestions) == 0 || model.slashSuggestions[0].Value != "/mode" {
+		t.Fatalf("expected /mode suggestion first, got %+v", model.slashSuggestions)
+	}
+	// /mode accepts arguments, so Enter fills the input (with a trailing space)
+	// and waits for the user to type or submit.
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next := updated.(Model)
+	if next.overlay != overlayNone {
+		t.Fatalf("arg command must not execute on first Enter, overlay=%v", next.overlay)
+	}
+	if got := next.input.Value(); got != "/mode " {
+		t.Fatalf("input after Enter = %q, want /mode ", got)
+	}
+	if next.slashOpen {
+		t.Fatal("popup should close after filling arg command")
+	}
+	// A second Enter runs the command with no argument.
+	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next = updated.(Model)
+	if next.overlay != overlayMode {
+		t.Fatalf("expected mode overlay on second Enter, got %v", next.overlay)
+	}
+}
+
+func TestSlashExactNoArgCommandExecutesOnFirstEnter(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	model.input.SetValue("/he")
+	model.refreshCompletion()
+	if !model.slashOpen || len(model.slashSuggestions) == 0 || model.slashSuggestions[0].Value != "/help" {
+		t.Fatalf("expected /help suggestion, got %+v", model.slashSuggestions)
+	}
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next := updated.(Model)
+	lines := manager.CurrentLines()
+	if len(lines) == 0 || lines[0].Type != "slash" || lines[0].Content != "/help" {
+		t.Fatalf("expected /help executed on first Enter, got %+v", lines)
+	}
+	if next.input.Value() != "" || next.slashOpen {
+		t.Fatalf("input/popup should be cleared after direct run: value=%q open=%v", next.input.Value(), next.slashOpen)
 	}
 }
 
@@ -423,23 +473,155 @@ func TestThinkingToggleEnterCollapsesAndExpands(t *testing.T) {
 	}
 	model.updateViewport()
 
-	// Thinking starts expanded (zcode style); first Enter collapses it.
+	// Default: process fold and thinking are both collapsed; only the answer shows.
+	if content := model.renderLines(); strings.Contains(content, "step by step") || !strings.Contains(content, "执行过程") {
+		t.Fatalf("default should fold thinking and show process header:\n%s", content)
+	}
+	// First Enter: open the overall process fold (thinking header still folded).
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	next := updated.(Model)
-	if !next.collapsedThinking[0] {
-		t.Fatalf("expected thinking collapsed after first Enter, got %v", next.collapsedThinking[0])
+	if !next.expandedProcess[0] {
+		t.Fatalf("expected process fold expanded after first Enter, got %v", next.expandedProcess)
 	}
-	if strings.Contains(next.renderLines(), "step by step") {
-		t.Fatal("collapsed thinking content must be hidden")
+	if next.expandedThinking[0] {
+		t.Fatal("thinking should remain collapsed when process fold opens")
 	}
-	// Second Enter: expand it again.
+	// Second Enter: expand the thinking block itself.
 	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	next = updated.(Model)
-	if next.collapsedThinking[0] {
-		t.Fatalf("expected thinking expanded after second Enter, got %v", next.collapsedThinking[0])
+	if !next.expandedThinking[0] {
+		t.Fatalf("expected thinking expanded after second Enter, got %v", next.expandedThinking)
 	}
 	if !strings.Contains(next.renderLines(), "step by step") {
 		t.Fatal("expanded thinking content must be visible")
+	}
+}
+
+func TestTurnFoldsIntermediateProcessAndKeepsFinalOutside(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	_ = manager.AppendLine(session.Line{Type: "user", Content: "fix bug"})
+	_ = manager.AppendLine(session.Line{Type: "assistant", Content: "let me inspect", Thinking: "plan", Duration: "1s"})
+	_ = manager.AppendLine(session.Line{Type: "tool", ToolName: "read_file", ToolInput: `{"path":"a.go"}`, ToolOutput: "line1\nline2", Duration: "0s"})
+	_ = manager.AppendLine(session.Line{Type: "assistant", Content: "fixed it", Thinking: "verify"})
+	model.updateViewport()
+
+	// Default: one collapsed process fold hides intermediate output, tool card
+	// and thinking; the final answer stays outside at top level.
+	content := model.renderLines()
+	if !strings.Contains(content, "▸ 执行过程 · 思考 2 · 输出 1 · 工具 1") {
+		t.Fatalf("missing collapsed process summary:\n%s", content)
+	}
+	if !strings.Contains(content, "fixed") {
+		t.Fatalf("final answer must stay outside the fold:\n%s", content)
+	}
+	for _, hidden := range []string{"inspect", "plan", "verify", "a.go"} {
+		if strings.Contains(content, hidden) {
+			t.Fatalf("collapsed fold leaked %q:\n%s", hidden, content)
+		}
+	}
+
+	// Expanding the overall fold reveals intermediate narration, the tool card
+	// and nested thinking headers (thinking still collapsed by default).
+	model.expandedProcess[0] = true
+	model.updateViewport()
+	content = model.renderLines()
+	if !strings.Contains(content, "▾ 执行过程") {
+		t.Fatalf("expanded process header missing:\n%s", content)
+	}
+	if !strings.Contains(content, "inspect") || !strings.Contains(content, "a.go") {
+		t.Fatalf("expanded fold missing intermediate output/tool:\n%s", content)
+	}
+	if strings.Contains(content, "plan") || strings.Contains(content, "verify") {
+		t.Fatalf("nested thinking must remain collapsed:\n%s", content)
+	}
+	if got := strings.Count(content, "▸ 思考"); got != 2 {
+		t.Fatalf("want 2 collapsed thinking headers, got %d:\n%s", got, content)
+	}
+	if strings.Index(content, "inspect") >= strings.Index(content, "fixed") {
+		t.Fatalf("final answer must render after process content:\n%s", content)
+	}
+}
+
+func TestStreamingAnswerStaysOutsideProcessFold(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	_ = manager.AppendLine(session.Line{Type: "user", Content: "go"})
+	model.busy = true
+	updated, _ := model.Update(outputMsg("\x00thinking:work"))
+	model = updated.(Model)
+	updated, _ = model.Update(outputMsg("final answer"))
+	model = updated.(Model)
+	model.typewriterPos = len(model.currentResponse)
+
+	content := model.renderLines()
+	if strings.Contains(content, "work") {
+		t.Fatalf("streaming thinking must stay collapsed:\n%s", content)
+	}
+	if !strings.Contains(content, "执行过程") || !strings.Contains(content, "运行中") {
+		t.Fatalf("running process header missing:\n%s", content)
+	}
+	if !strings.Contains(content, "final") || !strings.Contains(content, "answer") {
+		t.Fatalf("streaming answer must render outside the fold:\n%s", content)
+	}
+
+	// Once the turn finishes, the process fold collapses by default and the
+	// final answer remains the visible conclusion.
+	updated, _ = model.Update(doneMsg{})
+	model = updated.(Model)
+	content = model.renderLines()
+	if strings.Contains(content, "work") {
+		t.Fatalf("finished thinking must stay collapsed:\n%s", content)
+	}
+	if !strings.Contains(content, "▸ 执行过程 · 思考 1") || !strings.Contains(content, "final") {
+		t.Fatalf("finished turn should show collapsed fold + final answer:\n%s", content)
+	}
+}
+
+func TestProcessFoldOnlyExpandedWhileRunning(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	_ = manager.AppendLine(session.Line{Type: "user", Content: "go"})
+	_ = manager.AppendLine(session.Line{Type: "tool", ToolName: "read_file", ToolInput: `{"path":"a.go"}`, ToolOutput: "x", Duration: "0s"})
+
+	// Idle / finished turns stay folded even without a final answer line.
+	model.updateViewport()
+	if content := model.renderLines(); !strings.Contains(content, "▸ 执行过程") || strings.Contains(content, "a.go") {
+		t.Fatalf("idle turn should keep process folded:\n%s", content)
+	}
+
+	// While the turn is executing, the process fold is expanded by default.
+	model.busy = true
+	model.updateViewport()
+	if content := model.renderLines(); !strings.Contains(content, "执行过程") || !strings.Contains(content, "运行中") || !strings.Contains(content, "a.go") {
+		t.Fatalf("running turn should expand process:\n%s", content)
+	}
+
+	// Manual toggles during a run are discarded when the turn finishes.
+	model.expandedProcess[0] = true
+	updated, _ := model.Update(doneMsg{})
+	next := updated.(Model)
+	if _, ok := next.expandedProcess[0]; ok {
+		t.Fatalf("finish should clear runtime process override, got %v", next.expandedProcess)
+	}
+	if content := next.renderLines(); !strings.Contains(content, "▸ 执行过程") || strings.Contains(content, "a.go") {
+		t.Fatalf("finished turn must collapse process:\n%s", content)
+	}
+}
+
+func TestUserMessageBackgroundFitsViewport(t *testing.T) {
+	state := session.NewState("read", "model", "/tmp/workspace")
+	manager := newStubManager()
+	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
+	model.viewport.Width = 40
+	_ = manager.AppendLine(session.Line{Type: "user", Content: "hello\n这是一条比较长的用户消息，用来确认带底色的消息块在狭窄视口里也会正常换行而不会溢出。"})
+	for _, row := range strings.Split(model.renderLines(), "\n") {
+		if w := lipgloss.Width(row); w > model.viewport.Width {
+			t.Fatalf("user message row width %d exceeds viewport %d:\n%s", w, model.viewport.Width, row)
+		}
 	}
 }
 
@@ -452,33 +634,55 @@ func TestThinkingMouseClickToggles(t *testing.T) {
 	}
 	model.updateViewport()
 
-	// Locate the rendered content line that holds the thinking toggle
-	content := model.renderLines()
-	toggleLineIdx := -1
-	for i, l := range strings.Split(content, "\n") {
-		if strings.Contains(l, "思考") {
-			toggleLineIdx = i
-			break
+	findRow := func(content, substr string, exclude string) int {
+		for i, l := range strings.Split(content, "\n") {
+			if strings.Contains(l, substr) && (exclude == "" || !strings.Contains(l, exclude)) {
+				return i
+			}
 		}
+		return -1
 	}
-	if toggleLineIdx < 0 {
-		t.Fatalf("no thinking toggle found in rendered content:\n%s", content)
+	clickRow := func(m Model, contentRow int) Model {
+		y := contentRow - m.viewport.YOffset + 1
+		updated, _ := m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
+		return updated.(Model)
 	}
-	// Body starts at row 1 (below the status bar); content starts at col 1 (right of the border)
-	y := toggleLineIdx - model.viewport.YOffset + 1
-	x := 2
 
-	// First click on the "思考" label: collapse the expanded content
-	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: x, Y: y})
-	next := updated.(Model)
-	if !next.collapsedThinking[0] {
-		t.Fatalf("expected thinking collapsed after click, got %v", next.collapsedThinking[0])
+	// Click the overall process header to expand the fold.
+	content := model.renderLines()
+	foldRow := findRow(content, "执行过程", "")
+	if foldRow < 0 {
+		t.Fatalf("no process fold found:\n%s", content)
 	}
-	// Click again: expand back
-	updated, _ = next.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: x, Y: y})
-	next = updated.(Model)
-	if next.collapsedThinking[0] {
-		t.Fatalf("expected thinking expanded after second click, got %v", next.collapsedThinking[0])
+	next := clickRow(model, foldRow)
+	if !next.expandedProcess[0] {
+		t.Fatalf("click on process header must expand fold, got %v", next.expandedProcess)
+	}
+	if next.expandedThinking[0] {
+		t.Fatal("thinking must remain collapsed after expanding process")
+	}
+	content = next.renderLines()
+	if strings.Contains(content, "step by step") {
+		t.Fatal("collapsed thinking content must be hidden")
+	}
+	thinkRow := findRow(content, "思考", "执行过程")
+	if thinkRow < 0 {
+		t.Fatalf("no thinking toggle found:\n%s", content)
+	}
+	// Click the thinking header: expand it.
+	next = clickRow(next, thinkRow)
+	if !next.expandedThinking[0] {
+		t.Fatalf("expected thinking expanded after click, got %v", next.expandedThinking)
+	}
+	if !strings.Contains(next.renderLines(), "step by step") {
+		t.Fatal("expanded thinking content must be visible")
+	}
+	// Click again to collapse it.
+	content = next.renderLines()
+	thinkRow = findRow(content, "▾ 思考", "")
+	next = clickRow(next, thinkRow)
+	if next.expandedThinking[0] {
+		t.Fatalf("expected thinking collapsed after second click, got %v", next.expandedThinking)
 	}
 }
 
@@ -492,22 +696,25 @@ func TestThinkingMouseClickDuringStreaming(t *testing.T) {
 	model.updateViewport()
 
 	content := model.renderLines()
-	toggleLineIdx := -1
+	thinkRow := -1
 	for i, l := range strings.Split(content, "\n") {
-		if strings.Contains(l, "思考") {
-			toggleLineIdx = i
+		if strings.Contains(l, "思考") && !strings.Contains(l, "执行过程") {
+			thinkRow = i
 			break
 		}
 	}
-	if toggleLineIdx < 0 {
+	if thinkRow < 0 {
 		t.Fatalf("no streaming thinking toggle found in rendered content:\n%s", content)
 	}
-	y := toggleLineIdx - model.viewport.YOffset + 1
+	if model.expandedThinking[-1] {
+		t.Fatal("streaming thinking must be collapsed by default")
+	}
+	y := thinkRow - model.viewport.YOffset + 1
 
 	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
 	next := updated.(Model)
-	if !next.collapsedThinking[-1] {
-		t.Fatalf("expected streaming thinking collapsed after click, got %v", next.collapsedThinking[-1])
+	if !next.expandedThinking[-1] {
+		t.Fatalf("expected streaming thinking expanded after click, got %v", next.expandedThinking[-1])
 	}
 }
 
@@ -523,30 +730,28 @@ func TestMouseClickOutsideViewportIgnored(t *testing.T) {
 	// Click on the status bar (row 0): must not toggle
 	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: 0})
 	next := updated.(Model)
-	if next.collapsedThinking[0] {
-		t.Fatal("click on status bar must not toggle thinking")
+	if next.expandedProcess[0] || next.expandedThinking[0] {
+		t.Fatal("click on status bar must not toggle")
 	}
-	// Click on a non-toggle content row (the assistant message row at content
-	// line 1 — the thinking toggle sits above it at content line 0): must not toggle
-	y := 2 // body row 2 = viewport content line 1 (assistant message)
+	// Click on a non-toggle content row below the process header: must not toggle
+	y := 2 // viewport content line 1 (blank line between fold header and answer)
 	updated, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
 	next = updated.(Model)
-	if next.collapsedThinking[0] {
-		t.Fatal("click on a non-toggle row must not toggle thinking")
+	if next.expandedProcess[0] || next.expandedThinking[0] {
+		t.Fatal("click on a non-toggle row must not toggle")
 	}
 	// Release (not a press) must not toggle either
 	updated, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft, X: 2, Y: y + 1})
 	next = updated.(Model)
-	if next.collapsedThinking[0] {
-		t.Fatal("mouse release must not toggle thinking")
+	if next.expandedProcess[0] || next.expandedThinking[0] {
+		t.Fatal("mouse release must not toggle")
 	}
 }
 
-// TestThinkingStreamsVisiblyDuringThinkingPhase verifies thinking text is
-// rendered (auto-expanded) while it streams, before any answer text arrives —
-// previously the streaming block was gated on currentResponse being non-empty,
-// so thinking content was invisible during the whole thinking phase.
-func TestThinkingStreamsVisiblyDuringThinkingPhase(t *testing.T) {
+// TestThinkingStreamsCollapsedByDefault verifies thinking stays folded while
+// streaming, with its presence visible through the process header and the
+// nested "▸ 思考" toggle; expanding via Enter reveals the streamed text.
+func TestThinkingStreamsCollapsedByDefault(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
 	model.busy = true
@@ -554,28 +759,39 @@ func TestThinkingStreamsVisiblyDuringThinkingPhase(t *testing.T) {
 	updated, _ := model.Update(outputMsg("\x00thinking:step by step "))
 	updated, _ = updated.Update(outputMsg("\x00thinking:carefully"))
 	next := updated.(Model)
-	if next.collapsedThinking[-1] {
-		t.Fatal("streaming thinking must be expanded (not collapsed) while streaming")
+	if next.expandedThinking[-1] {
+		t.Fatal("streaming thinking must be collapsed by default")
+	}
+	content := next.renderLines()
+	if strings.Contains(content, "step by step") {
+		t.Fatalf("collapsed streaming thinking content must be hidden:\n%s", content)
+	}
+	if !strings.Contains(content, "执行过程") || !strings.Contains(content, "▸ 思考") {
+		t.Fatalf("process and collapsed thinking headers must render:\n%s", content)
+	}
+	// Expand streaming thinking with Enter (empty input while busy).
+	updated, _ = next.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next = updated.(Model)
+	if !next.expandedThinking[-1] {
+		t.Fatal("Enter should expand streaming thinking")
 	}
 	// Let the render tick reveal the buffered thinking text.
 	for i := 0; i < 50 && next.thinkingTypewriterPos < len(next.thinkingContent); i++ {
 		updated, _ = next.Update(renderTickMsg(time.Now()))
 		next = updated.(Model)
 	}
-	content := next.renderLines()
+	content = next.renderLines()
 	if !strings.Contains(content, "step by step carefully") {
-		t.Fatalf("thinking content must be visible while streaming:\n%s", content)
+		t.Fatalf("expanded thinking content must be visible while streaming:\n%s", content)
 	}
 	if !strings.Contains(content, "思考 · 持续了") {
 		t.Fatalf("expanded thinking header must render:\n%s", content)
 	}
 }
 
-// TestAnswerKeepsThinkingVisible verifies the zcode-style behavior: the
-// thinking block stays expanded once answer text starts arriving — with
-// reasoning-heavy models most of the visible narration lives in thinking, so
-// collapsing it would hide everything between tool calls.
-func TestAnswerKeepsThinkingVisible(t *testing.T) {
+// TestAnswerKeepsThinkingCollapsed verifies thinking stays folded once answer
+// text starts streaming, while the answer itself renders outside the fold.
+func TestAnswerKeepsThinkingCollapsed(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
 	model.busy = true
@@ -588,40 +804,47 @@ func TestAnswerKeepsThinkingVisible(t *testing.T) {
 		updated, _ = next.Update(renderTickMsg(time.Now()))
 		next = updated.(Model)
 	}
+	if next.expandedThinking[-1] {
+		t.Fatal("thinking must stay collapsed once the answer starts")
+	}
 	content := next.renderLines()
 	// ANSI markup wraps words separately, so match single tokens.
 	if !strings.Contains(content, "hello") || !strings.Contains(content, "world") {
-		t.Fatalf("answer must render:\n%s", content)
+		t.Fatalf("answer must render outside the fold:\n%s", content)
 	}
-	if !strings.Contains(content, "step by step") {
-		t.Fatal("thinking content must stay visible once the answer starts")
+	if strings.Contains(content, "step by step") {
+		t.Fatalf("collapsed thinking content must stay hidden:\n%s", content)
 	}
-	if !strings.Contains(content, "思考 · 持续了") {
-		t.Fatalf("expanded thinking header must render:\n%s", content)
+	if !strings.Contains(content, "执行过程") || !strings.Contains(content, "▸ 思考") {
+		t.Fatalf("fold and thinking headers must render:\n%s", content)
 	}
 }
 
-// TestManualCollapseSurvivesAnswerStart verifies a user-initiated collapse
+// TestManualExpandSurvivesAnswerStart verifies a user-initiated expansion
 // isn't undone when the answer starts streaming.
-func TestManualCollapseSurvivesAnswerStart(t *testing.T) {
+func TestManualExpandSurvivesAnswerStart(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
 	model.busy = true
 	updated, _ := model.Update(outputMsg("\x00thinking:step by step"))
-	// User collapses it manually while streaming (Enter with empty input).
+	// User expands the thinking block manually while streaming (Enter with empty input).
 	updated, _ = updated.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	next := updated.(Model)
-	if !next.collapsedThinking[-1] {
-		t.Fatal("manual Enter toggle should collapse streaming thinking")
+	if !next.expandedThinking[-1] {
+		t.Fatal("manual Enter toggle should expand streaming thinking")
 	}
-	// Answer starts: the block must stay collapsed.
+	// Answer starts: the block must stay expanded.
 	updated, _ = next.Update(outputMsg("the answer"))
 	final := updated.(Model)
-	if !final.collapsedThinking[-1] {
-		t.Fatal("manual collapse must survive answer start")
+	if !final.expandedThinking[-1] {
+		t.Fatal("manual expansion must survive answer start")
 	}
-	if strings.Contains(final.renderLines(), "step by step") {
-		t.Fatal("collapsed thinking content must stay hidden")
+	for i := 0; i < 50 && final.thinkingTypewriterPos < len(final.thinkingContent); i++ {
+		updated, _ = final.Update(renderTickMsg(time.Now()))
+		final = updated.(Model)
+	}
+	if !strings.Contains(final.renderLines(), "step by step") {
+		t.Fatal("expanded thinking content must stay visible")
 	}
 }
 
@@ -647,19 +870,19 @@ func TestClickToggleWithWideLineAbove(t *testing.T) {
 	wrapped := lipgloss.NewStyle().Width(vw).MaxWidth(vw).Render(content)
 	toggleRow := -1
 	for i, l := range strings.Split(wrapped, "\n") {
-		if strings.Contains(l, "思考") {
+		if strings.Contains(l, "执行过程") {
 			toggleRow = i
 			break
 		}
 	}
 	if toggleRow < 0 {
-		t.Fatalf("no thinking toggle found:\n%s", wrapped)
+		t.Fatalf("no process fold toggle found:\n%s", wrapped)
 	}
 	y := toggleRow - model.viewport.YOffset + 1
 	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
 	next := updated.(Model)
-	if !next.collapsedThinking[1] {
-		t.Fatalf("click must toggle thinking even with a wide line above (toggle row %d)", toggleRow)
+	if !next.expandedProcess[0] {
+		t.Fatalf("click must toggle process fold even with a wide line above (toggle row %d)", toggleRow)
 	}
 }
 
@@ -719,7 +942,7 @@ func TestToolCallResetsStreamingState(t *testing.T) {
 	if next.thinkingContent != "" || next.currentResponse != "" {
 		t.Fatalf("streaming buffers must be flushed into history, got %q / %q", next.thinkingContent, next.currentResponse)
 	}
-	if next.collapsedThinking[-1] {
+	if next.expandedThinking[-1] {
 		t.Fatal("streaming thinking state must be cleared after a tool call")
 	}
 }
@@ -749,32 +972,41 @@ func TestInterruptFinalizesPartialResponse(t *testing.T) {
 	}
 }
 
-// TestThinkingRendersAboveAnswer verifies thinking is shown above (before) the
-// assistant answer, matching the order in which thinking is produced.
+// TestThinkingRendersAboveAnswer verifies thinking renders above (before) the
+// assistant answer once its process fold is opened, matching production order.
 func TestThinkingRendersAboveAnswer(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	model := NewModel(context.Background(), stubRunner{}, newStubManager(), noopStore{}, &testApplier{}, state, testConfig())
 	if err := model.manager.(*stubManager).AppendLine(session.Line{Type: "assistant", Content: "the answer", Thinking: "the thinking"}); err != nil {
 		t.Fatalf("append line: %v", err)
 	}
+	if content := func() string { model.updateViewport(); return model.renderLines() }(); strings.Contains(content, "the thinking") {
+		t.Fatalf("thinking must be collapsed by default:\n%s", content)
+	}
+	model.expandedProcess[0] = true
+	model.expandedThinking[0] = true
 	model.updateViewport()
 
 	toggleIdx := -1
+	bodyIdx := -1
 	answerIdx := -1
 	for i, l := range strings.Split(model.renderLines(), "\n") {
-		if strings.Contains(l, "思考") && toggleIdx < 0 {
+		if strings.Contains(l, "思考") && !strings.Contains(l, "执行过程") && toggleIdx < 0 {
 			toggleIdx = i
+		}
+		if strings.Contains(l, "the thinking") && bodyIdx < 0 {
+			bodyIdx = i
 		}
 		// ANSI escape sequences render words separately; match a plain token.
 		if strings.Contains(l, "answer") && answerIdx < 0 {
 			answerIdx = i
 		}
 	}
-	if toggleIdx < 0 || answerIdx < 0 {
+	if toggleIdx < 0 || answerIdx < 0 || bodyIdx < 0 {
 		t.Fatalf("missing thinking/answer:\n%s", model.renderLines())
 	}
-	if toggleIdx >= answerIdx {
-		t.Fatalf("thinking (line %d) must appear above answer (line %d):\n%s", toggleIdx, answerIdx, model.renderLines())
+	if toggleIdx >= answerIdx || bodyIdx >= answerIdx {
+		t.Fatalf("thinking (header %d, body %d) must appear above answer (line %d):\n%s", toggleIdx, bodyIdx, answerIdx, model.renderLines())
 	}
 }
 
@@ -786,11 +1018,14 @@ func TestThinkingCollapseWithMultilineExpansion(t *testing.T) {
 	state := session.NewState("read", "model", "/tmp/workspace")
 	manager := newStubManager()
 	model := NewModel(context.Background(), stubRunner{}, manager, noopStore{}, &testApplier{}, state, testConfig())
-	// Two assistant messages, each with multiline thinking (both expanded by
-	// default, zcode style).
+	// Two consecutive standalone assistant replies form separate turns; open the
+	// first turn's thinking to expand multiple rows above the second toggle.
 	multi := "line1\nline2\nline3"
 	_ = manager.AppendLine(session.Line{Type: "assistant", Content: "answer one", Thinking: multi})
 	_ = manager.AppendLine(session.Line{Type: "assistant", Content: "answer two", Thinking: multi})
+	model.expandedProcess[0] = true
+	model.expandedProcess[1] = true
+	model.expandedThinking[0] = true
 	model.updateViewport()
 
 	content := model.renderLines()
@@ -800,7 +1035,7 @@ func TestThinkingCollapseWithMultilineExpansion(t *testing.T) {
 	secondToggle := -1
 	count := 0
 	for i, l := range lines {
-		if strings.Contains(l, "思考") {
+		if strings.Contains(l, "思考") && !strings.Contains(l, "执行过程") {
 			count++
 			if count == 2 {
 				secondToggle = i
@@ -814,12 +1049,12 @@ func TestThinkingCollapseWithMultilineExpansion(t *testing.T) {
 	y := secondToggle - model.viewport.YOffset + 1
 	updated, _ := model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 2, Y: y})
 	next := updated.(Model)
-	if !next.collapsedThinking[1] {
-		t.Fatalf("click on second toggle (content line %d) must collapse thinking #2, got collapsedThinking=%v", secondToggle, next.collapsedThinking)
+	if !next.expandedThinking[1] {
+		t.Fatalf("click on second toggle (content line %d) must expand thinking #2, got expandedThinking=%v", secondToggle, next.expandedThinking)
 	}
 	// First block must remain expanded.
-	if next.collapsedThinking[0] {
-		t.Fatalf("first thinking block should stay expanded, got %v", next.collapsedThinking)
+	if !next.expandedThinking[0] {
+		t.Fatalf("first thinking block should stay expanded, got %v", next.expandedThinking)
 	}
 }
 

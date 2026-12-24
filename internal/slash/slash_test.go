@@ -153,6 +153,37 @@ func TestApplySuggestion(t *testing.T) {
 	if got := ApplySuggestion("/mode w", Suggestion{Value: "write"}); got != "/mode write" {
 		t.Fatalf("expected /mode write, got %q", got)
 	}
+	// Optional-arg commands also get a trailing space so the argument can be
+	// typed directly after selecting the command.
+	if got := ApplySuggestion("/models", Suggestion{Value: "/models"}); got != "/models " {
+		t.Fatalf("expected /models with trailing space, got %q", got)
+	}
+}
+
+func TestTakesArgs(t *testing.T) {
+	cases := map[string]bool{
+		"/help":     false,
+		"/h":        false,
+		"/clear":    false,
+		"/exit":     false,
+		"/model":    false,
+		"/session":  false,
+		"/status":   false,
+		"/mode":     true,
+		"/models":   true,
+		"/agent":    true,
+		"/rename":   true,
+		"/export":   true,
+		"/skill":    true,
+		"/memory":   true,
+		"/memories": true,
+		"/mcp":      true,
+	}
+	for name, want := range cases {
+		if got := TakesArgs(name); got != want {
+			t.Errorf("TakesArgs(%q) = %v, want %v", name, got, want)
+		}
+	}
 }
 
 func TestCommandsList(t *testing.T) {

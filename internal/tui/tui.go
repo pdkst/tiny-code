@@ -149,10 +149,11 @@ type Model struct {
 	// Tool expansion
 	expandedTools   map[int]bool
 	currentResponse string
-	// Thinking display: blocks are expanded by default (zcode style — the
-	// reasoning text stays readable); the map marks blocks the user collapsed.
-	collapsedThinking map[int]bool
-	thinkingContent   string
+	// Thinking display: blocks are collapsed by default; the map marks blocks
+	// the user expanded.
+	expandedThinking map[int]bool
+	expandedProcess  map[int]bool
+	thinkingContent  string
 	// Thinking phase timing for the "思考 · 持续了 N 秒" header: the clock
 	// starts at the segment's first thinking chunk and freezes when answer
 	// text starts (or the segment is flushed into history).
@@ -165,7 +166,7 @@ type Model struct {
 	thinkingTypewriterPos int
 	tickCount             int
 	// Markdown render cache keyed by content, valid for one width
-	md mdState
+	md uikit.Markdown
 	// Last content pushed into the viewport (skip redundant re-wraps)
 	lastViewport string
 	// Pending write overlay
@@ -237,9 +238,10 @@ type endpointModelsMsg struct {
 // lineIndex is the session line index, or -1 for the streaming-thinking toggle
 // and for synthesized live sub-agent cards (which carry paneID instead).
 type toggleLine struct {
-	kind      string // "thinking" | "tool" | "pending" | "subagent" | "fileview"
+	kind      string // "process" | "thinking" | "tool" | "pending" | "subagent" | "fileview"
 	lineIndex int
 	paneID    string // sub-agent pane id for synthesized cards (lineIndex = -1)
+	expanded  bool   // effective expanded state at render time (process fold)
 }
 
 func NewModel(ctx context.Context, runner Runner, manager SessionManager, store SessionStore, applier FileApplier, state *session.State, cfg *config.Config) Model {
@@ -255,26 +257,27 @@ func NewModel(ctx context.Context, runner Runner, manager SessionManager, store 
 	vp := viewport.New(80, 10)
 
 	return Model{
-		ctx:               ctx,
-		runner:            runner,
-		manager:           manager,
-		store:             store,
-		applier:           applier,
-		state:             state,
-		cfg:               cfg,
-		input:             input,
-		viewport:          vp,
-		status:            buildStatus(cfg.Agent.Name, state.Model, state.Workspace, state.Mode, true),
-		events:            make(chan tea.Msg, 256),
-		expandedTools:     make(map[int]bool),
-		collapsedThinking: make(map[int]bool),
-		toggleTargets:     make(map[int]toggleLine),
-		subPanes:          make(map[string]*subAgentPane),
-		subAgentByLine:    make(map[int]string),
-		subMeta:           make(map[string]subMeta),
-		subLinkLen:        -1,
-		turnChangeIdx:     make(map[string]int),
-		mouseEnabled:      true,
+		ctx:              ctx,
+		runner:           runner,
+		manager:          manager,
+		store:            store,
+		applier:          applier,
+		state:            state,
+		cfg:              cfg,
+		input:            input,
+		viewport:         vp,
+		status:           buildStatus(cfg.Agent.Name, state.Model, state.Workspace, state.Mode, true),
+		events:           make(chan tea.Msg, 256),
+		expandedTools:    make(map[int]bool),
+		expandedThinking: make(map[int]bool),
+		expandedProcess:  make(map[int]bool),
+		toggleTargets:    make(map[int]toggleLine),
+		subPanes:         make(map[string]*subAgentPane),
+		subAgentByLine:   make(map[int]string),
+		subMeta:          make(map[string]subMeta),
+		subLinkLen:       -1,
+		turnChangeIdx:    make(map[string]int),
+		mouseEnabled:     true,
 	}
 }
 
@@ -493,7 +496,7 @@ func (m *Model) resetStreaming() {
 	m.thinkingContent = ""
 	m.typewriterPos = 0
 	m.thinkingTypewriterPos = 0
-	delete(m.collapsedThinking, -1)
+	delete(m.expandedThinking, -1)
 	m.thinkingStart = time.Time{}
 	m.thinkingElapsed = 0
 }
@@ -579,7 +582,7 @@ func (m *Model) applyLayout() {
 	vpW := m.width - 4
 	vpH := max(5, m.height-statusBarHeight-inputBoxHeight)
 	m.viewport = viewport.New(max(20, vpW), vpH)
-	m.md = mdState{} // width changed: invalidate markdown cache
+	m.md.Reset() // width changed: invalidate markdown cache
 	content := m.renderLines()
 	m.lastViewport = content
 	m.viewport.SetContent(content)
@@ -871,6 +874,15 @@ func (m *Model) persistSubTrace(pane *subAgentPane) {
 	}
 }
 
+// collapseActiveProcess clears any explicit process-fold override for the
+// newest turn so that, once execution stops, the fold returns to its collapsed
+// default even if the user toggled it while the turn was running.
+func (m *Model) collapseActiveProcess() {
+	if gid, ok := lastTurnStart(m.manager.CurrentLines()); ok {
+		delete(m.expandedProcess, gid)
+	}
+}
+
 // finishSubPanes stops panes whose run cannot report its own end after a main
 // run finishes: synchronous runs finalize via their done event before the tool
 // message, so only a lost event needs this net. Background runs outlive the
@@ -894,6 +906,9 @@ func (m *Model) clearSubPanes() {
 	m.subLinkLen = -1 // 行关联随会话失效，下次渲染重建
 	m.activeSub = ""
 	m.fileView = nil
+	m.expandedTools = make(map[int]bool)
+	m.expandedThinking = make(map[int]bool)
+	m.expandedProcess = make(map[int]bool)
 	m.resetTurnChanges()
 }
 
@@ -908,24 +923,25 @@ func (m *Model) renderLines() string {
 		header = startupPage(m)
 	}
 	content := renderConversation(convView{
-		header:            header,
-		lines:             m.manager.CurrentLines(),
-		streamText:        m.currentResponse,
-		streamThinking:    m.thinkingContent,
-		textPos:           m.typewriterPos,
-		thinkPos:          m.thinkingTypewriterPos,
-		busy:              m.busy,
-		expandedTools:     m.expandedTools,
-		collapsedThinking: m.collapsedThinking,
-		thinkElapsed:      m.thinkingDuration(),
-		frame:             m.tickCount,
-		md:                &m.md,
-		width:             m.viewport.Width,
-		targets:           m.toggleTargets,
-		subAgentLines:     m.subAgentByLine,
-		subBadges:         badges,
-		subMeta:           m.subMeta,
-		pendingPanes:      pending,
+		header:           header,
+		lines:            m.manager.CurrentLines(),
+		streamText:       m.currentResponse,
+		streamThinking:   m.thinkingContent,
+		textPos:          m.typewriterPos,
+		thinkPos:         m.thinkingTypewriterPos,
+		busy:             m.busy,
+		expandedTools:    m.expandedTools,
+		expandedThinking: m.expandedThinking,
+		expandedProcess:  m.expandedProcess,
+		thinkElapsed:     m.thinkingDuration(),
+		frame:            m.tickCount,
+		md:               &m.md,
+		width:            m.viewport.Width,
+		targets:          m.toggleTargets,
+		subAgentLines:    m.subAgentByLine,
+		subBadges:        badges,
+		subMeta:          m.subMeta,
+		pendingPanes:     pending,
 	})
 	return content
 }
@@ -1080,6 +1096,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		m.cancel = nil
 		m.finishSubPanes()
+		m.collapseActiveProcess()
 		m.resetStreaming()
 		// Writes that already landed still count, even on a failed run.
 		m.flushTurnChanges()
@@ -1087,6 +1104,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// User-initiated interrupt already reported; don't stack a
 			// "context canceled" error line on top of it.
 			m.announceQueued()
+			m.updateViewport()
 			return m, nil
 		}
 		m.appendLine(session.Line{Type: "error", Content: msg.err.Error()})
@@ -1097,9 +1115,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		m.cancel = nil
 		m.finishSubPanes()
+		m.collapseActiveProcess()
 		m.flushStreamingLine()
 		m.flushTurnChanges()
 		m.refreshStatus("")
+		// Repaint even when the turn produced neither a final text line nor
+		// workspace changes, so the process fold visually collapses on finish.
+		m.updateViewport()
 		// A queued submission starts the next turn right away.
 		if len(m.queue) > 0 {
 			next := m.queue[0]

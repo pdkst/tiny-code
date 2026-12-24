@@ -17,11 +17,8 @@ import (
 // 映射（模式色、欢迎横幅组装）。
 
 var (
-	cAccent = uikit.Default.Accent // 品牌紫：assistant 标记、提示、选中项
-	cUser   = uikit.Default.User   // 用户消息青
-	cBody   = uikit.Default.Body   // 工具输出正文
+	cAccent = uikit.Default.Accent // 品牌紫：悬浮窗边框、提示
 	cFaint  = uikit.Default.Faint  // 填充点、次级提示
-	cSep    = uikit.Default.Sep    // 回合分隔线
 	cOK     = uikit.Default.OK     // 成功 / 新增
 	cErr    = uikit.Default.Err    // 失败 / 删除
 	cWarn   = uikit.Default.Warn   // 运行中 / 写入模式

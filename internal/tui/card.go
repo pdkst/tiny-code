@@ -84,7 +84,7 @@ func (c toolCard) ui() uikit.ToolCard {
 // View 渲染整卡。
 func (c toolCard) View() string { return c.ui().View() }
 
-// stats 是折叠头部右缘的统计（文件卡专属）：读取显示行数、写入/编辑显示
+// stats 是头部左侧摘要与时长之间的统计（文件卡专属）：读取显示行数、写入/编辑显示
 // ±diffstat；其余工具交给 uikit 的行数提示。
 func (c toolCard) stats() string {
 	if !c.FileView {

@@ -25,3 +25,20 @@ func Leader(left, right string, width int, fill lipgloss.Color) string {
 	dots := lipgloss.NewStyle().Foreground(fill).Render(strings.Repeat("·", gap))
 	return left + " " + dots + " " + right
 }
+
+// LeftRow 渲染紧凑的左侧头部行「左摘要 右状态」：直接用空格衔接，不再用
+// 中缝填充点把状态推到右侧；超宽时优先截断左侧摘要，保留状态标记。
+func LeftRow(left, right string, width int) string {
+	if right == "" {
+		if width > 0 && Width(left) > width {
+			return Truncate(left, max(4, width))
+		}
+		return left
+	}
+	if width > 0 && Width(left)+Width(right)+1 > width {
+		if avail := width - Width(right) - 1; avail >= 4 {
+			left = Truncate(left, avail)
+		}
+	}
+	return left + " " + right
+}

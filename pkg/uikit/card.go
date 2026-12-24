@@ -9,9 +9,9 @@ import (
 )
 
 // ToolCard 渲染一次工具执行（coding agent 会话流的原子卡）。折叠时是一行
-// 「图标 动词(摘要) 时长 ····· 状态」的引导行，展开后头部下接圆角正文盒：
+// 左侧紧凑排布的「图标 动词(摘要) 时长 状态」头部，展开后头部下接圆角正文盒：
 //
-//	⚡ 终端 git status 1.2s ··············· ✓ ▸ 12 行
+//	⚡ 终端 git status 1.2s ✓ ▸ 12 行
 //	╭──────────────────────────────────────╮
 //	│  $ git status                         │
 //	│  ⎿ M README.md                        │
@@ -52,7 +52,7 @@ type ToolCard struct {
 	Frame    int // 动画帧：spinner 与呼吸色由此驱动
 	Expanded bool
 	Hint     string // 右缘操作提示（⤢ 实时 / ⤢ 回放）
-	Stats    string // 折叠时右缘的预着色统计（文件 ±diffstat 等），优先于行数
+	Stats    string // 摘要与时长之间的预着色统计（文件 ±diffstat 等），优先于行数
 	Boxed    bool   // 头部外圈加状态色方框（子任务卡）
 	BoxColor Color  // 方框配色（空则按 State 取）
 	Width    int
@@ -125,10 +125,13 @@ func (c ToolCard) leftCore() string {
 	return left
 }
 
-// headerRow 渲染常显头部行：执行时长跟在左侧摘要末尾，右对齐区只留状态
-// 与展开提示。
+// headerRow 渲染常显头部行：执行时长跟在左侧摘要末尾，统计信息（文件行数/
+// ±diffstat）紧跟在摘要后、时长前，右对齐区只留状态与展开提示。
 func (c ToolCard) headerRow(width int) string {
 	left := c.leftCore()
+	if c.Stats != "" && c.State != StateRunning {
+		left += " " + c.Stats
+	}
 	if c.Duration != "" {
 		left += " " + Hint(c.Duration)
 	}
@@ -143,8 +146,6 @@ func (c ToolCard) headerRow(width int) string {
 	case c.Stats != "":
 		if c.Expanded {
 			right = Hint("▾")
-		} else {
-			right = Hint(c.Stats)
 		}
 	case strings.TrimRight(c.Output, "\n") != "":
 		chevron := "▾"
@@ -163,7 +164,7 @@ func (c ToolCard) headerRow(width int) string {
 			right += " " + Hint(c.Hint)
 		}
 	}
-	return lipgloss.NewStyle().MaxWidth(max(20, c.Width)).Render(Leader(left, right, width, Default.Faint))
+	return lipgloss.NewStyle().MaxWidth(max(20, c.Width)).Render(LeftRow(left, right, width))
 }
 
 // bodyLines 渲染展开正文盒的行：可选 "$ cmd" 回显 + ⎿ 引导的输出树，
@@ -203,7 +204,7 @@ func linesOf(s string) int {
 	return len(strings.Split(strings.TrimRight(s, "\n"), "\n"))
 }
 
-// FileCard 渲染一个待写入文件卡：折叠时「✎ 路径 ····· ▸ +N −M ██▍」，
+// FileCard 渲染一个待写入文件卡：折叠时左侧紧凑展示「✎ 路径 ▸ +N −M ██▍」，
 // 展开后下接 diff 正文盒。写入确认浮层与历史记录里的待写入行共用。
 type FileCard struct {
 	Path     string
@@ -223,7 +224,7 @@ func (c FileCard) View() string {
 	} else {
 		right = Hint("▸ ") + StatBadge(added, deleted) + " " + StatBar(max(2, c.StatW), added, deleted)
 	}
-	header := lipgloss.NewStyle().MaxWidth(c.Width).Render(Leader(left, right, inner, Default.Faint))
+	header := lipgloss.NewStyle().MaxWidth(c.Width).Render(LeftRow(left, right, inner))
 	if !c.Expanded {
 		return header
 	}
@@ -254,11 +255,10 @@ type ChangesCard struct {
 
 func (c ChangesCard) View() string {
 	width := max(20, c.Width)
-	header := Leader(
+	header := LeftRow(
 		lipgloss.NewStyle().Bold(true).Foreground(Default.Accent).Render(c.Title),
 		Hint(itoa(len(c.Entries))+" 个文件"),
 		width,
-		Default.Faint,
 	)
 	rows := []string{header}
 	maxRows := c.MaxRows

@@ -145,6 +145,7 @@ func TestFileToolClickOpensFloatingViewer(t *testing.T) {
 		Name: "write_file", Input: `{"path":"a.go","content":"x"}`, Output: "--- a.go\n+++ a.go\n+1 x", Succeeded: true,
 	}})
 	model = updated.(Model)
+	expandAllProcessFolds(&model)
 	content := model.renderLines()
 	row := -1
 	for i, l := range strings.Split(content, "\n") {
@@ -185,6 +186,7 @@ func TestFileEditClickOpensViewerAnywhere(t *testing.T) {
 		Output: "--- a/OrderFacadeImpl.java\n+++ b/OrderFacadeImpl.java\n-1 old\n+1 new", Succeeded: true,
 	}})
 	model = updated.(Model)
+	expandAllProcessFolds(&model)
 	content := model.renderLines()
 	row := -1
 	for i, l := range strings.Split(content, "\n") {

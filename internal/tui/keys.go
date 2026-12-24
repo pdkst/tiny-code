@@ -357,22 +357,35 @@ func (m *Model) handleHistoryDown() bool {
 // --- Enter key handling ---
 
 func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
-	// Enter with the completion popup open only commits the highlighted
-	// suggestion into the input box and waits for further typing — it never
-	// submits in the same keypress.
+	// Enter with the completion popup open commits the highlighted suggestion.
+	// Slash commands that take no arguments execute right away (like a normal
+	// Enter on the command); commands that accept arguments, file mentions and
+	// skills only fill the input box and wait for further typing.
 	if m.slashOpen && len(m.slashSuggestions) > 0 {
-		m.applyCurrentSuggestion()
+		executeNow := false
+		if m.completionKind == "slash" && m.slashIndex < len(m.slashSuggestions) && len(m.attachments) == 0 {
+			suggestion := m.slashSuggestions[m.slashIndex]
+			if strings.HasPrefix(suggestion.Value, "/") && !slash.TakesArgs(suggestion.Value) {
+				m.input.SetValue(suggestion.Value)
+				m.input.CursorEnd()
+				executeNow = true
+			}
+		}
+		if !executeNow {
+			m.applyCurrentSuggestion()
+		}
 		m.closeSlashCompletion()
-		return m, nil
+		if !executeNow {
+			return m, nil
+		}
 	}
 	m.syncAttachments()
 	value := m.plainInputValue()
 	emptyInput := value == "" && len(m.attachments) == 0
 	// Streaming thinking stays toggleable while the agent runs (this is when
-	// users most often want to hide the live thinking text or peek at it —
-	// it starts expanded, zcode style).
+	// users most often want to hide the live thinking text or peek at it).
 	if m.pending == nil && emptyInput && m.busy && m.thinkingContent != "" {
-		m.collapsedThinking[-1] = !m.collapsedThinking[-1]
+		m.expandedThinking[-1] = !m.expandedThinking[-1]
 		m.updateViewportStreaming()
 		return m, nil
 	}
@@ -380,10 +393,22 @@ func (m Model) handleEnterKey() (tea.Model, tea.Cmd) {
 	if !m.busy && m.pending == nil && emptyInput {
 		lines := m.manager.CurrentLines()
 		if len(lines) > 0 && m.viewport.AtBottom() {
-			// Try thinking expansion first (more specific)
+			// Newest turn's overall process fold opens first when collapsed.
+			if gid, defExpanded, ok := lastProcessTurn(lines); ok {
+				expanded := defExpanded
+				if val, set := m.expandedProcess[gid]; set {
+					expanded = val
+				}
+				if !expanded {
+					m.expandedProcess[gid] = true
+					m.updateViewportStreaming()
+					return m, nil
+				}
+			}
+			// Try thinking expansion next (more specific)
 			for i := len(lines) - 1; i >= 0; i-- {
 				if lines[i].Type == "assistant" && lines[i].Thinking != "" {
-					m.collapsedThinking[i] = !m.collapsedThinking[i]
+					m.expandedThinking[i] = !m.expandedThinking[i]
 					m.updateViewportStreaming()
 					return m, nil
 				}
@@ -495,8 +520,10 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		switch target.kind {
+		case "process":
+			pane.expandedProcess[target.lineIndex] = !target.expanded
 		case "thinking":
-			pane.collapsedThinking[target.lineIndex] = !pane.collapsedThinking[target.lineIndex]
+			pane.expandedThinking[target.lineIndex] = !pane.expandedThinking[target.lineIndex]
 		case "tool":
 			pane.expandedTools[target.lineIndex] = !pane.expandedTools[target.lineIndex]
 		case "pending":
@@ -514,8 +541,10 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	switch target.kind {
+	case "process":
+		m.expandedProcess[target.lineIndex] = !target.expanded
 	case "thinking":
-		m.collapsedThinking[target.lineIndex] = !m.collapsedThinking[target.lineIndex]
+		m.expandedThinking[target.lineIndex] = !m.expandedThinking[target.lineIndex]
 	case "tool":
 		m.expandedTools[target.lineIndex] = !m.expandedTools[target.lineIndex]
 	case "pending":

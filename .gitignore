@@ -1,11 +1,5 @@
 .DS_Store
-.tinycode/history/
-.tinycode/cache/
-.tinycode/attachments/
-.tinycode/logs/
-.tinycode/sessions/
-.tinycode/state/
-.tinycode/tmp-write-test.txt
+.tinycode/
 /tc
 dist/
 configs/config.json
