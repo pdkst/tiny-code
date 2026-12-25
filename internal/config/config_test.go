@@ -209,10 +209,10 @@ func TestCurrentModelResolvesMetadata(t *testing.T) {
 	cfg := Default()
 	cfg.Provider.Type = "anthropic"
 	cfg.ProviderModels = defaultModels()
-	cfg.Model.Name = "claude-sonnet-5"
+	cfg.Model.Name = "claude-sonnet-5-6"
 	m := cfg.CurrentModel()
-	if m.DisplayName != "Claude Sonnet 5" || m.MaxTokens != 128000 || m.Temperature != 1.0 || !m.Thinking || !m.Vision {
-		t.Fatalf("expected full metadata for claude-sonnet-5, got %+v", m)
+	if m.DisplayName != "Claude Sonnet 5.6" || m.MaxTokens != 128000 || m.Temperature != 1.0 || !m.Thinking || !m.Vision {
+		t.Fatalf("expected full metadata for claude-sonnet-5-6, got %+v", m)
 	}
 
 	// Unlisted model falls back to the global model config

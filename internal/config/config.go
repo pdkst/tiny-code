@@ -402,39 +402,39 @@ func defaultModels() map[string][]ModelInfo {
 	return map[string][]ModelInfo{
 		// anthropic: Fable is the 2026 flagship tier, above Opus
 		"anthropic": {
-			{ID: "claude-fable-5-1", DisplayName: "Claude Fable 5.1", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
-			{ID: "claude-opus-5", DisplayName: "Claude Opus 5", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
-			{ID: "claude-sonnet-5", DisplayName: "Claude Sonnet 5", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
-			{ID: "claude-haiku-4-5", DisplayName: "Claude Haiku 4.5", MaxTokens: 64000, Temperature: 1.0, Thinking: true, Vision: true},
-			{ID: "claude-opus-4-8", DisplayName: "Claude Opus 4.8", MaxTokens: 64000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "claude-fable-5-2", DisplayName: "Claude Fable 5.2", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "claude-opus-5-6", DisplayName: "Claude Opus 5.6", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "claude-sonnet-5-6", DisplayName: "Claude Sonnet 5.6", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "claude-haiku-5-5", DisplayName: "Claude Haiku 5.5", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
 		},
 		"openai": {
-			{ID: "gpt-5.6", DisplayName: "GPT-5.6", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
-			{ID: "gpt-5.6-sol", DisplayName: "GPT-5.6 Sol", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
-			{ID: "gpt-5.6-terra", DisplayName: "GPT-5.6 Terra", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
-			{ID: "gpt-5.6-luna", DisplayName: "GPT-5.6 Luna", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
-			{ID: "gpt-5.5", DisplayName: "GPT-5.5", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
-			{ID: "gpt-5.5-codex", DisplayName: "GPT-5.5 Codex", MaxTokens: 128000, Temperature: 1.0, Thinking: true},
+			{ID: "gpt-6.3-astra", DisplayName: "GPT-6.3 Astra", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "gpt-6.2-sol", DisplayName: "GPT-6.2 Sol", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "gpt-6.1-terra", DisplayName: "GPT-6.1 Terra", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "gpt-6-luna", DisplayName: "GPT-6 Luna", MaxTokens: 128000, Temperature: 1.0, Thinking: true, Vision: true},
 		},
 		"glm": {
+			{ID: "glm-5.4", DisplayName: "GLM-5.4", MaxTokens: 131072, Temperature: 1.0, Thinking: true, Vision: true},
 			{ID: "glm-5.3", DisplayName: "GLM-5.3", MaxTokens: 131072, Temperature: 1.0, Thinking: true},
 			{ID: "glm-5.3-flash", DisplayName: "GLM-5.3-Flash", MaxTokens: 131072, Temperature: 1.0, Thinking: true, Vision: true},
-			{ID: "glm-5.2", DisplayName: "GLM-5.2", MaxTokens: 131072, Temperature: 1.0, Thinking: true},
+			{ID: "glm-5.3-flashx", DisplayName: "GLM-5.3-FlashX", MaxTokens: 131072, Temperature: 1.0, Thinking: true, Vision: true},
 		},
 		"deepseek": {
-			{ID: "deepseek-v4-pro", DisplayName: "DeepSeek-V4-Pro", MaxTokens: 65536, Temperature: 1.0, Thinking: true},
-			{ID: "deepseek-v4-flash", DisplayName: "DeepSeek-V4-Flash", MaxTokens: 65536, Temperature: 1.0, Thinking: true},
+			{ID: "deepseek-v4-pro", DisplayName: "DeepSeek-V4-Pro", MaxTokens: 393216, Temperature: 1.0, Thinking: true},
+			{ID: "deepseek-flash", DisplayName: "DeepSeek-V4.1-Flash", MaxTokens: 393216, Temperature: 1.0, Thinking: true, Vision: true},
 		},
 		"minimax": {
-			{ID: "MiniMax-M3", DisplayName: "MiniMax-M3", MaxTokens: 262144, Temperature: 1.0, Thinking: true, Vision: true},
-			{ID: "MiniMax-M2.7", DisplayName: "MiniMax-M2.7", MaxTokens: 131072, Temperature: 1.0, Thinking: true},
-			{ID: "MiniMax-M2.5", DisplayName: "MiniMax-M2.5", MaxTokens: 131072, Temperature: 1.0, Thinking: true},
+			{ID: "MiniMax-M4", DisplayName: "MiniMax-M4", MaxTokens: 262144, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "MiniMax-M4-Highspeed", DisplayName: "MiniMax-M4-Highspeed", MaxTokens: 262144, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "MiniMax-M3.1-Flash", DisplayName: "MiniMax-M3.1-Flash", MaxTokens: 524288, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "MiniMax-M3", DisplayName: "MiniMax-M3", MaxTokens: 524288, Temperature: 1.0, Thinking: true, Vision: true},
 		},
-		// kimi-k2.5 was retired 2026-08-31 (API returns 404), so it is not listed
+		// kimi-k2.5 was retired 2026-08-31 (API returns 404), so it is not listed.
+		// kimi-k3.2-flash is announced but not yet available on the API platform.
 		"kimi": {
+			{ID: "kimi-k3.1-pro", DisplayName: "Kimi K3.1 Pro", MaxTokens: 131072, Temperature: 1.0, Thinking: true, Vision: true},
+			{ID: "kimi-k3.1-pro-highspeed", DisplayName: "Kimi K3.1 Pro Highspeed", MaxTokens: 131072, Temperature: 1.0, Thinking: true, Vision: true},
 			{ID: "kimi-k3", DisplayName: "Kimi K3", MaxTokens: 65536, Temperature: 0.6, Thinking: true, Vision: true},
-			{ID: "kimi-k2.7-code", DisplayName: "Kimi K2.7 Code", MaxTokens: 32768, Temperature: 0.6, Thinking: true},
-			{ID: "kimi-k2.6", DisplayName: "Kimi K2.6", MaxTokens: 32768, Temperature: 0.6, Thinking: true, Vision: true},
 		},
 	}
 }
@@ -475,7 +475,7 @@ func Default() Config {
 			Type: "anthropic",
 		},
 		Model: ModelConfig{
-			Name:        "claude-sonnet-5",
+			Name:        "claude-sonnet-5-6",
 			MaxTokens:   8192,
 			Temperature: 1.0,
 			Stream:      true,
